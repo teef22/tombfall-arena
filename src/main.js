@@ -15,19 +15,27 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 function angLerp(a, b, t) { let d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return a + d * t; }
 function angDiff(a, b) { let d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; }
 
-const canvas = $('game'), ctx = canvas.getContext('2d');
+const canvas = $('game'), ctx = canvas.getContext('2d', { alpha: false });
 ctx.imageSmoothingEnabled = false;
 const lightCanvas = document.createElement('canvas'), lctx = lightCanvas.getContext('2d');
 let cssW = 0, cssH = 0, zoom = 1;
-const RES = 0.62;
-function resize() {
-  cssW = window.innerWidth; cssH = window.innerHeight;
+let RES = 0.62; // internal render scale; adaptively lowered on slow devices (see frame loop)
+const RES_BASE = 0.62, RES_MIN = 0.42;
+function applyCanvasSize() {
   canvas.width = Math.max(320, Math.floor(cssW * RES));
   canvas.height = Math.max(240, Math.floor(cssH * RES));
   lightCanvas.width = canvas.width; lightCanvas.height = canvas.height;
+}
+function resize() {
+  cssW = window.innerWidth; cssH = window.innerHeight;
+  applyCanvasSize();
   zoom = clamp(Math.min(cssW / 1150, cssH / 780) * 1.35, 0.62, 1.25);
 }
-window.addEventListener('resize', resize); resize();
+// Reallocating the backing store on every resize event (window drags fire
+// dozens/sec) hitches hard; coalesce to at most once per frame.
+let resizePending = false;
+window.addEventListener('resize', () => { resizePending = true; });
+resize();
 
 // ---------- Glow sprites (for additive pass) ----------
 const glowCache = new Map();
@@ -40,6 +48,31 @@ function glowSprite(color) {
   g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
   glowCache.set(color, c); return c;
 }
+const GLOW_ORANGE = glowSprite('#ff8a2a'), GLOW_EXPLOSION = glowSprite('#ff9d3c');
+const GLOW_WARM = glowSprite('#ffb35c'), GLOW_GREEN = glowSprite('#57e389');
+// Precomputed sprite tables (no Map/string-key lookups in the draw loop)
+const playerSprites = PLAYER_COLORS.map(c => [getPlayerSprite(c, 0), getPlayerSprite(c, 1), getPlayerSprite(c, 2)]);
+const flashSprites = PLAYER_COLORS.map(c => [getFlashSprite(c, 0), getFlashSprite(c, 1), getFlashSprite(c, 2)]);
+const weaponSpriteInfo = {};
+for (const id of WEAPON_ORDER) {
+  const spr = getWeaponSprite(id);
+  const ww = id === 'machete' ? 46 : (id === 'blunderbuss' || id === 'sunrifle' ? 56 : 50);
+  weaponSpriteInfo[id] = { spr, ww, wh: ww * spr.height / spr.width, aspect: spr.height / spr.width };
+}
+const treeSpriteTable = {};
+for (const theme of ['jungle', 'volcano', 'frost', 'sand']) treeSpriteTable[theme] = [0, 1, 2].map(v => getTreeSprite(v, theme));
+const nameWidthCache = new Map();
+function cachedTextWidth(label, prefix = '') {
+  const key = prefix + label;
+  let w = nameWidthCache.get(key);
+  if (w === undefined) {
+    w = ctx.measureText(label).width;
+    if (nameWidthCache.size > 256) nameWidthCache.clear();
+    nameWidthCache.set(key, w);
+  }
+  return w;
+}
+if (document.fonts?.ready) document.fonts.ready.then(() => nameWidthCache.clear());
 
 // ---------- Ground pre-render (per-map theme) ----------
 const ground = document.createElement('canvas');
@@ -61,7 +94,7 @@ function paintGround() {
   const data = getMapData();
   const th = THEMES[data.theme] || THEMES.jungle;
   ground.width = data.width; ground.height = data.height;
-  const g = ground.getContext('2d');
+  const g = ground.getContext('2d', { alpha: false });
   const rng = mulberry(20240 + data.width);
   const areaScale = (data.width * data.height) / (3200 * 2400);
   g.fillStyle = th.base; g.fillRect(0, 0, data.width, data.height);
@@ -179,8 +212,10 @@ paintGround();
 
 // ground decorations (bushes / rocks / flowers / logs)
 const decors = [];
+let decorSprites = []; // lazy per-decor baked sprites, parallel to decors[]
 function genDecors() {
   decors.length = 0;
+  decorSprites = [];
   const rng = mulberry(555 + WORLD_W);
   const target = Math.min(430, Math.round(240 * (WORLD_W * WORLD_H) / (3200 * 2400)));
   const inWall = (x, y, pad) => walls.some(w => x > w.x - pad && x < w.x + w.w + pad && y > w.y - pad && y < w.y + w.h + pad);
@@ -241,8 +276,30 @@ let autoFire = false; // X toggle — touchpad-friendly hands-free firing
 let announcedBeepSec = -1;
 let lastBoardRender = 0;
 let mouseSeen = false; // becomes true on first real mousemove (touch laptops / phones aim handling)
+let respawnShownState = null, respawnShownSec = -1; // HUD write caches (avoid DOM writes at snapshot rate)
+let announceVisible = false, dmgDirVisible = false;
 
 const particles = [], floaters = [], slashes = [], flashes = [], explosionsFx = [], rings = [];
+// Reused per-frame scratch (avoids allocating objects/arrays/closures in the render loop)
+const renderPool = new Map(), renderList = [];          // interpolated player objects
+const lightSpots = [], lightPool = [];                  // lighting-pass spots
+const drawList = [], drawPool = [];                     // y-sorted draw items {y,kind,ref,idx}
+const visibleTrees = [], visibleTreeSprites = [];       // trees culled into view this frame
+function addLight(x, y, r, color, flags = 0) {          // flags: 1=pulse, 2=flicker
+  let o = lightPool[lightSpots.length];
+  if (!o) { o = {}; lightPool[lightSpots.length] = o; }
+  o.x = x; o.y = y; o.r = r; o.color = color;
+  o.pulse = !!(flags & 1); o.flicker = !!(flags & 2);
+  lightSpots.push(o);
+}
+function pushDraw(y, kind, ref, idx) {
+  let o = drawPool[drawList.length];
+  if (!o) { o = {}; drawPool[drawList.length] = o; }
+  o.y = y; o.kind = kind; o.ref = ref; o.idx = idx;
+  drawList.push(o);
+}
+function swapRemove(arr, i) { arr[i] = arr[arr.length - 1]; arr.pop(); }
+let frameWeapon = null;
 const shotAnim = new Map();      // id -> {time, weapon}
 const prevShotSeq = new Map();
 const hpAnim = new Map();        // id -> time of last hp drop
@@ -330,6 +387,7 @@ function showAnnounce(main, sub = '', dur = 2200) {
   if (!main) return;
   el.announceMain.textContent = main; el.announceSub.textContent = sub;
   el.announce.classList.remove('hidden');
+  announceVisible = true;
   announceUntil = performance.now() + dur;
 }
 function toast(msg, ms = 2600) {
@@ -402,9 +460,12 @@ WEAPON_ORDER.forEach((id, i) => {
   el.weaponBar.appendChild(d); slotEls.push(d);
 });
 let weaponBarCache = '';
+let wbSnapSeen = null, wbWeaponSeen = null;
 function updateWeaponBar() {
   const inv = latestSnap?.you?.inv; if (!inv) return;
   const cur = effectiveWeapon();
+  if (latestSnap === wbSnapSeen && cur === wbWeaponSeen) return; // unchanged since last frame
+  wbSnapSeen = latestSnap; wbWeaponSeen = cur;
   const key = WEAPON_ORDER.map(id => inv[id]).join(',') + '|' + cur;
   if (key === weaponBarCache) return; weaponBarCache = key;
   WEAPON_ORDER.forEach((id, i) => {
@@ -417,8 +478,10 @@ function updateWeaponBar() {
   });
 }
 let liveBoardCache = '';
+let liveBoardSnapSeen = null;
 function updateLiveBoard() {
-  if (!latestSnap) return;
+  if (!latestSnap || latestSnap === liveBoardSnapSeen) return; // board can only change on a new snapshot
+  liveBoardSnapSeen = latestSnap;
   const b = boardFromSnap().slice(0, 5);
   const key = b.map(r => r.id + r.kills + r.deaths).join(',');
   if (key === liveBoardCache) return; liveBoardCache = key;
@@ -591,15 +654,17 @@ function onSnapshot(snap) {
   if (me) {
     if (!predictedInit || (me.alive && !wasAlive)) { predicted.x = me.x; predicted.y = me.y; predictedInit = true; }
     else if (me.alive) {
-      const d = Math.hypot(me.x - predicted.x, me.y - predicted.y);
-      if (d > 110) { predicted.x = me.x; predicted.y = me.y; }
-      else if (d > 4) { const f = d > 30 ? 0.45 : 0.16; predicted.x = lerp(predicted.x, me.x, f); predicted.y = lerp(predicted.y, me.y, f); }
+      const dx = me.x - predicted.x, dy = me.y - predicted.y, d2 = dx * dx + dy * dy;
+      if (d2 > 110 * 110) { predicted.x = me.x; predicted.y = me.y; }
+      else if (d2 > 16) { const d = Math.sqrt(d2); const f = d > 30 ? 0.45 : 0.16; predicted.x = lerp(predicted.x, me.x, f); predicted.y = lerp(predicted.y, me.y, f); }
     }
     if (me.alive && !wasAlive && joined) { /* respawn */ if (snap.you?.events?.length === 0) sfx.respawn(); burst(predicted.x, predicted.y, 18, ['#7ee0ff', '#ffffff'], 160, 0.5, 4); rings.push({ x: predicted.x, y: predicted.y, t: recv, r: 80, color: '#7ee0ff' }); }
     if (!me.alive && wasAlive) { /* death handled by personal event */ }
     wasAlive = me.alive;
-    el.respawn.classList.toggle('hidden', me.alive || podiumShown);
-    if (!me.alive) {
+    const showRespawn = !me.alive && !podiumShown;
+    if (showRespawn !== respawnShownState) { respawnShownState = showRespawn; el.respawn.classList.toggle('hidden', !showRespawn); }
+    if (!me.alive && me.respawnIn !== respawnShownSec) {
+      respawnShownSec = me.respawnIn;
       el.respawnCount.textContent = me.respawnIn;
       el.respawnBar.style.width = clamp(me.respawnIn / 3 * 100, 0, 100) + '%';
     }
@@ -610,8 +675,8 @@ function onSnapshot(snap) {
     const prevSeq = prevShotSeq.get(p.id);
     if (prevSeq !== undefined && p.shotSeq > prevSeq && p.id !== myId && p.alive) {
       shotAnim.set(p.id, { time: recv, weapon: p.weapon, x: p.x, y: p.y, angle: p.angle });
-      const d = Math.hypot(p.x - predicted.x, p.y - predicted.y);
-      if (d < 850 && WEAPONS[p.weapon]) sfx.shoot(p.weapon, d);
+      const dx = p.x - predicted.x, dy = p.y - predicted.y, d2 = dx * dx + dy * dy;
+      if (d2 < 850 * 850 && WEAPONS[p.weapon]) sfx.shoot(p.weapon, Math.sqrt(d2));
       if (WEAPONS[p.weapon] && !WEAPONS[p.weapon].melee) flashes.push({ x: p.x + Math.cos(p.angle) * 36, y: p.y + Math.sin(p.angle) * 36, angle: p.angle, t: recv, weapon: p.weapon });
     }
     prevShotSeq.set(p.id, p.shotSeq);
@@ -627,17 +692,18 @@ function onSnapshot(snap) {
   // so a hidden tab with live snapshots could otherwise grow them without bound)
   {
     const ids = new Set(snap.players.map(p => p.id));
-    for (const m of [shotAnim, prevShotSeq, hpAnim, prevHp, rollStart]) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
-    const nt = performance.now();
-    for (const [k, v] of [...chatBubble]) if (!ids.has(k) || v.until < nt) chatBubble.delete(k);
-    const cap = (arr, max) => { if (arr.length > max) arr.splice(0, arr.length - max); };
-    cap(flashes, 240); cap(slashes, 60); cap(rings, 120); cap(explosionsFx, 40);
+    for (const m of [shotAnim, prevShotSeq, hpAnim, prevHp, rollStart, renderPool]) for (const k of m.keys()) if (!ids.has(k)) m.delete(k);
+    for (const [k, v] of chatBubble) if (!ids.has(k) || v.until < recv) chatBubble.delete(k);
+    if (flashes.length > 240) flashes.splice(0, flashes.length - 240);
+    if (slashes.length > 60) slashes.splice(0, slashes.length - 60);
+    if (rings.length > 120) rings.splice(0, rings.length - 120);
+    if (explosionsFx.length > 40) explosionsFx.splice(0, explosionsFx.length - 40);
   }
 
   // global events
   for (const ev of snap.events || []) handleGlobalEvent(ev, recv);
   // personal events
-  for (const ev of snap.you?.events || []) handlePersonalEvent(ev, snap);
+  for (const ev of snap.you?.events || []) handlePersonalEvent(ev, snap, me);
 }
 function handleGlobalEvent(ev, recv) {
   const distOwn = () => Math.hypot(ev.x - predicted.x, ev.y - predicted.y);
@@ -659,7 +725,7 @@ function handleGlobalEvent(ev, recv) {
     case 'impact': burst(ev.x, ev.y, 5, ['#d9c9a3', '#9a8d76'], 160, 0.3, 3); if (distOwn() < 450) sfx.impact(); break;
     case 'swing': {
       slashes.push({ x: ev.x, y: ev.y, angle: ev.angle, t: recv, weapon: ev.weapon });
-      const d = Math.hypot(ev.x - predicted.x, ev.y - predicted.y);
+      const d = distOwn();
       if (d < 520) sfx.shoot('machete', d);
       break;
     }
@@ -675,8 +741,7 @@ function handleGlobalEvent(ev, recv) {
 }
 function SR_PAIR(ev) { return ev.kind === 'herb' ? ['#7df0a0'] : ['#e8c96a', '#fff3d6']; }
 const COMBO_NAMES = ['', '', 'DOUBLE KILL', 'TRIPLE KILL', 'QUAD KILL', 'RAMPAGE!', 'UNSTOPPABLE!'];
-function handlePersonalEvent(ev, snap) {
-  const me = snap.players.find(p => p.id === myId);
+function handlePersonalEvent(ev, snap, me) {
   switch (ev.type) {
     case 'hitmarker': {
       showHitmarker(ev.killed);
@@ -691,9 +756,9 @@ function handlePersonalEvent(ev, snap) {
       sfx.hurt();
       el.dmgVignette.style.opacity = '1';
       setTimeout(() => el.dmgVignette.style.opacity = '0', 180);
-      const dd = $('dmg-dir');
+      const dd = el.dmgDir;
       dd.style.transform = `rotate(${ev.fromAngle * 180 / Math.PI + 90}deg)`;
-      dd.style.opacity = '1'; dmgDirUntil = performance.now() + 650;
+      dd.style.opacity = '1'; dmgDirVisible = true; dmgDirUntil = performance.now() + 650;
       break;
     }
     case 'kill': {
@@ -730,24 +795,35 @@ function handlePersonalEvent(ev, snap) {
 }
 
 // ---------- Interpolation ----------
+function pooledRenderPlayer(p) {
+  let o = renderPool.get(p.id);
+  if (!o) { o = {}; renderPool.set(p.id, o); }
+  Object.assign(o, p);
+  return o;
+}
 function interpolatedPlayers() {
-  if (!snapshots.length) return [];
+  renderList.length = 0;
+  if (!snapshots.length) return renderList;
   const renderT = performance.now() - 105;
   let a = snapshots[0], b = null;
   for (let i = snapshots.length - 1; i >= 0; i--) {
     if (snapshots[i].recv <= renderT) { a = snapshots[i]; b = snapshots[i + 1] || null; break; }
-    if (i === 0) { a = snapshots[0]; b = snapshots[1] || null; }
   }
-  if (!b || b === a) return a.snap.players.map(p => ({ ...p, rx: p.x, ry: p.y }));
+  if (!b || b === a) {
+    for (const p of a.snap.players) { const o = pooledRenderPlayer(p); o.rx = p.x; o.ry = p.y; renderList.push(o); }
+    return renderList;
+  }
   const f = clamp((renderT - a.recv) / Math.max(1, b.recv - a.recv), 0, 1);
-  const bMap = new Map(b.snap.players.map(p => [p.id, p]));
-  const out = [];
   for (const pa of a.snap.players) {
-    const pb = bMap.get(pa.id); if (!pb) continue;
-    out.push({ ...pb, rx: lerp(pa.x, pb.x, f), ry: lerp(pa.y, pb.y, f),
-      angle: angLerp(pa.angle, pb.angle, f), walkPhase: lerp(pa.walkPhase, pb.walkPhase, f) });
+    let pb = null; // ≤8 players: linear search beats building a Map every frame
+    for (const cand of b.snap.players) if (cand.id === pa.id) { pb = cand; break; }
+    if (!pb) continue;
+    const o = pooledRenderPlayer(pb);
+    o.rx = lerp(pa.x, pb.x, f); o.ry = lerp(pa.y, pb.y, f);
+    o.angle = angLerp(pa.angle, pb.angle, f); o.walkPhase = lerp(pa.walkPhase, pb.walkPhase, f);
+    renderList.push(o);
   }
-  return out;
+  return renderList;
 }
 
 // ---------- Input ----------
@@ -799,16 +875,19 @@ window.addEventListener('wheel', (e) => {
   cycleWeapon(e.deltaY > 0 ? 1 : -1);
 }, { passive: true });
 
+const moveScratch = { x: 0, y: 0 }; // reused; callers consume it synchronously
 function moveInputVector() {
-  if (document.activeElement === el.chatInput || menuShown || !joined) return { x: 0, y: 0 };
+  if (document.activeElement === el.chatInput || menuShown || !joined) { moveScratch.x = 0; moveScratch.y = 0; return moveScratch; }
   let x = 0, y = 0;
   if (keys.has('KeyA') || keys.has('ArrowLeft')) x -= 1;
   if (keys.has('KeyD') || keys.has('ArrowRight')) x += 1;
   if (keys.has('KeyW') || keys.has('ArrowUp')) y -= 1;
   if (keys.has('KeyS') || keys.has('ArrowDown')) y += 1;
-  if (touchMove.active && Math.hypot(touchMove.x, touchMove.y) > 0.12) { x = touchMove.x; y = touchMove.y; }
-  const L = Math.hypot(x, y); if (L > 1) { x /= L; y /= L; }
-  return { x, y };
+  if (touchMove.active && (touchMove.x * touchMove.x + touchMove.y * touchMove.y) > 0.0144) { x = touchMove.x; y = touchMove.y; }
+  const L2 = x * x + y * y;
+  if (L2 > 1) { const L = Math.sqrt(L2); x /= L; y /= L; }
+  moveScratch.x = x; moveScratch.y = y;
+  return moveScratch;
 }
 function requestSlot(n) {
   const id = WEAPON_ORDER[n - 1]; if (!id) return;
@@ -867,74 +946,95 @@ bindJoy('joy-move', touchMove); bindJoy('joy-aim', touchAim);
 $('touch-roll').addEventListener('touchstart', e => { e.preventDefault(); pendingRoll = true; startLocalRoll(); }, { passive: false });
 
 // ---------- World drawing helpers ----------
-function drawWall(w, idx) {
+function drawWall(w, idx, c = ctx) {
   const isLow = w.kind === 'low';
   const frontH = isLow ? 12 : (w.style === 'pillar' ? 22 : 18);
   // shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.32)';
-  ctx.fillRect(w.x + 7, w.y + 9, w.w, w.h);
+  c.fillStyle = 'rgba(0,0,0,0.32)';
+  c.fillRect(w.x + 7, w.y + 9, w.w, w.h);
   // front face (south side)
-  ctx.fillStyle = isLow ? '#6d6152' : '#756a5c';
-  ctx.fillRect(w.x, w.y + w.h - frontH, w.w, frontH);
-  ctx.fillStyle = 'rgba(0,0,0,0.25)';
-  ctx.fillRect(w.x, w.y + w.h - frontH, w.w, 3);
-  ctx.fillStyle = 'rgba(255,255,255,0.10)';
-  ctx.fillRect(w.x, w.y + w.h - 4, w.w, 2);
+  c.fillStyle = isLow ? '#6d6152' : '#756a5c';
+  c.fillRect(w.x, w.y + w.h - frontH, w.w, frontH);
+  c.fillStyle = 'rgba(0,0,0,0.25)';
+  c.fillRect(w.x, w.y + w.h - frontH, w.w, 3);
+  c.fillStyle = 'rgba(255,255,255,0.10)';
+  c.fillRect(w.x, w.y + w.h - 4, w.w, 2);
   // top face
-  ctx.fillStyle = w.style === 'pillar' ? '#9d9484' : '#948b7a';
-  ctx.fillRect(w.x, w.y, w.w, w.h - frontH);
-  ctx.fillStyle = 'rgba(255,255,255,0.16)';
-  ctx.fillRect(w.x, w.y, w.w, 4);
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  ctx.fillRect(w.x, w.y + w.h - frontH - 2, w.w, 2);
+  c.fillStyle = w.style === 'pillar' ? '#9d9484' : '#948b7a';
+  c.fillRect(w.x, w.y, w.w, w.h - frontH);
+  c.fillStyle = 'rgba(255,255,255,0.16)';
+  c.fillRect(w.x, w.y, w.w, 4);
+  c.fillStyle = 'rgba(0,0,0,0.18)';
+  c.fillRect(w.x, w.y + w.h - frontH - 2, w.w, 2);
   // stone courses
-  ctx.strokeStyle = 'rgba(40,36,28,0.35)'; ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  for (let x = Math.ceil(w.x / 40) * 40; x < w.x + w.w; x += 40) { ctx.moveTo(x, w.y); ctx.lineTo(x, w.y + w.h - frontH); }
-  for (let y = Math.ceil(w.y / 40) * 40 + 40; y < w.y + w.h - frontH; y += 40) { ctx.moveTo(w.x, y); ctx.lineTo(w.x + w.w, y); }
-  ctx.stroke();
+  c.strokeStyle = 'rgba(40,36,28,0.35)'; c.lineWidth = 1.6;
+  c.beginPath();
+  for (let x = Math.ceil(w.x / 40) * 40; x < w.x + w.w; x += 40) { c.moveTo(x, w.y); c.lineTo(x, w.y + w.h - frontH); }
+  for (let y = Math.ceil(w.y / 40) * 40 + 40; y < w.y + w.h - frontH; y += 40) { c.moveTo(w.x, y); c.lineTo(w.x + w.w, y); }
+  c.stroke();
   // speckles / moss
   const pts = wallSpeck[idx] || [];
-  ctx.fillStyle = 'rgba(70,64,52,0.5)';
-  for (const p of pts) ctx.fillRect(w.x + p.x, w.y + p.y, 3, 3);
-  if (isLow) { ctx.fillStyle = '#4f8a44'; ctx.fillRect(w.x, w.y, w.w, 5); ctx.fillStyle = '#6fbf5a'; ctx.fillRect(w.x, w.y, w.w, 2); }
+  c.fillStyle = 'rgba(70,64,52,0.5)';
+  for (const p of pts) c.fillRect(w.x + p.x, w.y + p.y, 3, 3);
+  if (isLow) { c.fillStyle = '#4f8a44'; c.fillRect(w.x, w.y, w.w, 5); c.fillStyle = '#6fbf5a'; c.fillRect(w.x, w.y, w.w, 2); }
   if (w.style === 'pillar') {
     const ih = Math.max(6, w.h - frontH - 8);
-    ctx.fillStyle = 'rgba(90,82,68,0.55)';
-    ctx.fillRect(w.x + 9, w.y + 9, Math.max(4, w.w - 18), Math.max(4, ih - 10));
-    ctx.strokeStyle = 'rgba(232,201,106,0.55)'; ctx.lineWidth = 2.5;
-    ctx.strokeRect(w.x + 4, w.y + 4, w.w - 8, ih);
+    c.fillStyle = 'rgba(90,82,68,0.55)';
+    c.fillRect(w.x + 9, w.y + 9, Math.max(4, w.w - 18), Math.max(4, ih - 10));
+    c.strokeStyle = 'rgba(232,201,106,0.55)'; c.lineWidth = 2.5;
+    c.strokeRect(w.x + 4, w.y + 4, w.w - 8, ih);
   }
 }
-function drawDeco(d, t) {
+// (Walls are drawn vector-direct each frame: with the AABB culling in the main
+// loop only on-screen walls are drawn, and solid fillRect spans rasterize
+// cheaper than scaled sprite blits on software canvas — measured locally.)
+const BUSH_COLORS = {
+  jungle: ['#2c6b34', '#3f9455', '#57bc6a'], volcano: ['#3a2a22', '#54402f', '#6b4a3a'],
+  frost: ['#5d7d8c', '#7d99a8', '#e8f2f8'], sand: ['#7d7f4a', '#9a9a58', '#b5ad6d'],
+};
+const FLOWER_COLS = ['#ff8ab0', '#ffd166', '#b78bff', '#ff7a5c'];
+function drawDeco(d, t, c = ctx) {
   const sway = Math.sin(t / 900 + d.seed) * 1.5;
   if (d.type === 'bush') {
-    const bc = { jungle: ['#2c6b34', '#3f9455', '#57bc6a'], volcano: ['#3a2a22', '#54402f', '#6b4a3a'],
-      frost: ['#5d7d8c', '#7d99a8', '#e8f2f8'], sand: ['#7d7f4a', '#9a9a58', '#b5ad6d'] }[clientTheme] || ['#2c6b34', '#3f9455', '#57bc6a'];
-    ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.beginPath(); ctx.ellipse(d.x + 3, d.y + 8, 20 * d.s, 7, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = bc[0]; ctx.beginPath(); ctx.arc(d.x - 8 * d.s, d.y, 11 * d.s, 0, 7); ctx.arc(d.x + 8 * d.s, d.y, 12 * d.s, 0, 7); ctx.arc(d.x + sway, d.y - 7 * d.s, 13 * d.s, 0, 7); ctx.fill();
-    ctx.fillStyle = bc[1]; ctx.beginPath(); ctx.arc(d.x - 4 + sway, d.y - 6 * d.s, 8 * d.s, 0, 7); ctx.fill();
-    ctx.fillStyle = bc[2]; ctx.fillRect(d.x - 6 + sway, d.y - 11 * d.s, 4, 3); ctx.fillRect(d.x + 6 + sway, d.y - 7 * d.s, 3, 3);
+    const bc = BUSH_COLORS[clientTheme] || BUSH_COLORS.jungle;
+    c.fillStyle = 'rgba(0,0,0,0.22)'; c.beginPath(); c.ellipse(d.x + 3, d.y + 8, 20 * d.s, 7, 0, 0, 7); c.fill();
+    c.fillStyle = bc[0]; c.beginPath(); c.arc(d.x - 8 * d.s, d.y, 11 * d.s, 0, 7); c.arc(d.x + 8 * d.s, d.y, 12 * d.s, 0, 7); c.arc(d.x + sway, d.y - 7 * d.s, 13 * d.s, 0, 7); c.fill();
+    c.fillStyle = bc[1]; c.beginPath(); c.arc(d.x - 4 + sway, d.y - 6 * d.s, 8 * d.s, 0, 7); c.fill();
+    c.fillStyle = bc[2]; c.fillRect(d.x - 6 + sway, d.y - 11 * d.s, 4, 3); c.fillRect(d.x + 6 + sway, d.y - 7 * d.s, 3, 3);
   } else if (d.type === 'rock') {
-    ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(d.x + 3, d.y + 7, 15 * d.s, 5, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = '#8d8578'; ctx.fillRect(d.x - 12 * d.s, d.y - 5, 24 * d.s, 11);
-    ctx.fillStyle = '#a89f90'; ctx.fillRect(d.x - 12 * d.s, d.y - 5, 24 * d.s, 3);
-    ctx.fillStyle = '#6f675c'; ctx.fillRect(d.x - 2 * d.s, d.y - 5, 3, 11);
+    c.fillStyle = 'rgba(0,0,0,0.25)'; c.beginPath(); c.ellipse(d.x + 3, d.y + 7, 15 * d.s, 5, 0, 0, 7); c.fill();
+    c.fillStyle = '#8d8578'; c.fillRect(d.x - 12 * d.s, d.y - 5, 24 * d.s, 11);
+    c.fillStyle = '#a89f90'; c.fillRect(d.x - 12 * d.s, d.y - 5, 24 * d.s, 3);
+    c.fillStyle = '#6f675c'; c.fillRect(d.x - 2 * d.s, d.y - 5, 3, 11);
   } else if (d.type === 'flower') {
-    const cols = ['#ff8ab0', '#ffd166', '#b78bff', '#ff7a5c'];
     for (let i = 0; i < 5; i++) {
       const fx = d.x + Math.cos(d.seed + i * 2.2) * 9 * d.s + sway, fy = d.y + Math.sin(d.seed * 2 + i * 1.7) * 5;
-      ctx.fillStyle = '#2c6b34'; ctx.fillRect(fx - 1, fy, 2, 5);
-      ctx.fillStyle = cols[(i + ((d.seed * 10) | 0)) % 4]; ctx.fillRect(fx - 2, fy - 3, 5, 4);
-      ctx.fillStyle = '#fff3d6'; ctx.fillRect(fx, fy - 2, 2, 2);
+      c.fillStyle = '#2c6b34'; c.fillRect(fx - 1, fy, 2, 5);
+      c.fillStyle = FLOWER_COLS[(i + ((d.seed * 10) | 0)) % 4]; c.fillRect(fx - 2, fy - 3, 5, 4);
+      c.fillStyle = '#fff3d6'; c.fillRect(fx, fy - 2, 2, 2);
     }
   } else { // log
-    ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(d.x + 3, d.y + 5, 24 * d.s, 6, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = '#7a5230'; ctx.fillRect(d.x - 22 * d.s, d.y - 6, 44 * d.s, 12);
-    ctx.fillStyle = '#9a6f42'; ctx.fillRect(d.x - 22 * d.s, d.y - 6, 44 * d.s, 4);
-    ctx.fillStyle = '#c9a86a'; ctx.beginPath(); ctx.arc(d.x - 22 * d.s, d.y, 6, 0, 7); ctx.fill();
-    ctx.fillStyle = '#4f8a44'; ctx.fillRect(d.x - 6, d.y - 9, 16, 4);
+    c.fillStyle = 'rgba(0,0,0,0.25)'; c.beginPath(); c.ellipse(d.x + 3, d.y + 5, 24 * d.s, 6, 0, 0, 7); c.fill();
+    c.fillStyle = '#7a5230'; c.fillRect(d.x - 22 * d.s, d.y - 6, 44 * d.s, 12);
+    c.fillStyle = '#9a6f42'; c.fillRect(d.x - 22 * d.s, d.y - 6, 44 * d.s, 4);
+    c.fillStyle = '#c9a86a'; c.beginPath(); c.arc(d.x - 22 * d.s, d.y, 6, 0, 7); c.fill();
+    c.fillStyle = '#4f8a44'; c.fillRect(d.x - 6, d.y - 9, 16, 4);
   }
+}
+// Decorations are static per map: bake each to a small sprite on first sight
+// (sway is re-applied as a whole-sprite offset for bushes/flowers).
+function getDecorSprite(d, idx) {
+  let sp = decorSprites[idx];
+  if (sp) return sp;
+  const W = Math.ceil(76 * d.s), H = Math.ceil(58 * d.s);
+  const ox = Math.floor(W / 2), oy = Math.floor(26 * d.s);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  drawDeco({ x: ox, y: oy, type: d.type, seed: d.seed, s: d.s }, -d.seed * 900, g); // t chosen so sway = 0
+  sp = { c, ox, oy };
+  decorSprites[idx] = sp;
+  return sp;
 }
 function drawPickup(pk, t, def) {
   const bob = Math.sin(t / 420 + pk.id * 1.7) * 4;
@@ -947,7 +1047,8 @@ function drawPickup(pk, t, def) {
     ctx.globalAlpha = 0.28;
     const spr = pk.kind === 'herb' ? herbSprite : getWeaponSprite(pk.weapon);
     const sw = pk.kind === 'herb' ? 30 : 52;
-    ctx.drawImage(spr, pk.x - sw / 2, pk.y - sw * (spr.height / spr.width) / 2 - 8 + bob * 0.2, sw, sw * spr.height / spr.width);
+    const sh0 = pk.kind === 'herb' ? sw * spr.height / spr.width : sw * (weaponSpriteInfo[pk.weapon]?.aspect ?? spr.height / spr.width);
+    ctx.drawImage(spr, pk.x - sw / 2, pk.y - sh0 / 2 - 8 + bob * 0.2, sw, sh0);
     ctx.globalAlpha = 1;
     if (def) {
       const prog = 1 - clamp((pk.respawnIn || 0) / def.respawn, 0, 1);
@@ -970,24 +1071,23 @@ function drawPickup(pk, t, def) {
   ctx.beginPath(); ctx.ellipse(pk.x, pk.y + 12, 26 + Math.sin(t / 300 + pk.id) * 3, 9, 0, 0, 7); ctx.stroke();
   const spr = pk.kind === 'herb' ? herbSprite : getWeaponSprite(pk.weapon);
   const sw = pk.kind === 'herb' ? 34 : (pk.weapon === 'sunrifle' ? 64 : 56);
-  const sh = sw * spr.height / spr.width;
+  const sh = pk.kind === 'herb' ? sw * spr.height / spr.width : sw * (weaponSpriteInfo[pk.weapon]?.aspect ?? spr.height / spr.width);
   const rot = Math.sin(t / 700 + pk.id * 2) * 0.12;
+  // (No shadowBlur glow here — it forces a software blur per pickup per frame;
+  // the pulsing ring + lighting pass already sell the glow.)
   ctx.save(); ctx.translate(pk.x, pk.y - 10 + bob); ctx.rotate(rot);
-  if (pk.kind === 'weapon' && WEAPONS[pk.weapon]) {
-    ctx.shadowColor = WEAPONS[pk.weapon].tracer; ctx.shadowBlur = 14;
-    ctx.drawImage(spr, -sw / 2, -sh / 2, sw, sh);
-    ctx.shadowBlur = 0;
-  } else ctx.drawImage(spr, -sw / 2, -sh / 2, sw, sh);
+  ctx.drawImage(spr, -sw / 2, -sh / 2, sw, sh);
   ctx.restore();
 }
 function drawPlayer(rp, t) {
   const isMe = rp.id === myId;
   const col = PLAYER_COLORS[rp.color] || '#ffffff';
-  const moving = Math.hypot(rp.moveVec?.x || 0, rp.moveVec?.y || 0) > 0.05 || (rp.speedNow || 0) > 25;
+  const mvx = rp.moveVec?.x || 0, mvy = rp.moveVec?.y || 0;
+  const moving = (mvx * mvx + mvy * mvy) > 0.0025 || (rp.speedNow || 0) > 25;
   const frame = moving && !rp.rolling ? (Math.floor(rp.walkPhase * 1.4) % 2 === 0 ? 1 : 2) : 0;
   const bobY = moving && !rp.rolling ? Math.abs(Math.sin(rp.walkPhase * 1.4)) * -2.5 : Math.sin(t / 600 + rp.x) * 0.8;
-  const flash = performance.now() - (hpAnim.get(rp.id) || -9999) < 130;
-  const spr = flash ? getFlashSprite(col, frame) : getPlayerSprite(col, frame);
+  const flash = t - (hpAnim.get(rp.id) || -9999) < 130;
+  const spr = flash ? (flashSprites[rp.color]?.[frame] || getFlashSprite(col, frame)) : (playerSprites[rp.color]?.[frame] || getPlayerSprite(col, frame));
   const W = 58, H = 70;
   // shadow
   ctx.fillStyle = 'rgba(0,0,0,0.38)';
@@ -995,8 +1095,8 @@ function drawPlayer(rp, t) {
   ctx.save();
   ctx.translate(rp.rx, rp.ry + bobY);
   if (rp.rolling) {
-    const st = rollStart.get(rp.id) || performance.now();
-    const prog = clamp((performance.now() - st) / 280, 0, 1);
+    const st = rollStart.get(rp.id) || t;
+    const prog = clamp((t - st) / 280, 0, 1);
     ctx.rotate(prog * Math.PI * 2 * (Math.cos(rp.angle) < 0 ? -1 : 1));
     ctx.globalAlpha = 0.92;
   }
@@ -1013,17 +1113,19 @@ function drawPlayer(rp, t) {
 
   // weapon (drawn pointing along aim; hidden while rolling)
   if (!rp.rolling && rp.alive) {
-    const wid = isMe ? effectiveWeapon() : rp.weapon;
-    const wspr = getWeaponSprite(wid);
+    const wid = isMe ? (frameWeapon || effectiveWeapon()) : rp.weapon;
+    const wi = weaponSpriteInfo[wid];
+    const wspr = wi ? wi.spr : getWeaponSprite(wid);
     const shot = shotAnim.get(rp.id);
-    const sinceShot = shot ? performance.now() - shot.time : 9999;
-    const isMeShot = isMe && performance.now() - recoilT < 9999 ? performance.now() - recoilT : sinceShot;
+    const sinceShot = shot ? t - shot.time : 9999;
+    const meShotAge = t - recoilT;
+    const isMeShot = isMe && meShotAge < 9999 ? meShotAge : sinceShot;
     let kick = 0, swingRot = 0;
     const wp = WEAPONS[wid];
     if (wp?.melee && isMeShot < 200) { const p = isMeShot / 200; swingRot = lerp(-1.15, 1.0, p); kick = Math.sin(p * Math.PI) * 8; }
     else if (sinceShot < 120 || (isMe && isMeShot < 120)) kick = 5 * (1 - Math.min(sinceShot, isMeShot) / 120);
-    const ww = wid === 'machete' ? 46 : wid === 'blunderbuss' || wid === 'sunrifle' ? 56 : 50;
-    const wh = ww * wspr.height / wspr.width;
+    const ww = wi ? wi.ww : 50;
+    const wh = wi ? wi.wh : ww * wspr.height / wspr.width;
     ctx.save();
     ctx.translate(rp.rx + Math.cos(rp.angle) * 6, rp.ry - 4 + bobY * 0.4);
     ctx.rotate(rp.angle + swingRot);
@@ -1034,11 +1136,11 @@ function drawPlayer(rp, t) {
 
   // nameplate + hp (not for self)
   if (!isMe && rp.alive) {
-    const dOwn = Math.hypot(rp.rx - predicted.x, rp.ry - predicted.y);
-    if (dOwn < 780 || !joined) {
+    const ndx = rp.rx - predicted.x, ndy = rp.ry - predicted.y;
+    if ((ndx * ndx + ndy * ndy) < 780 * 780 || !joined) {
       ctx.font = '700 12px Outfit, sans-serif'; ctx.textAlign = 'center';
-      const label = rp.name + (rp.isBot ? '' : '');
-      const wdt = ctx.measureText(label).width + 12;
+      const label = rp.name;
+      const wdt = cachedTextWidth(label) + 12;
       ctx.fillStyle = 'rgba(8,14,10,0.62)';
       ctx.fillRect(rp.rx - wdt / 2, rp.ry - 52, wdt, 17);
       ctx.fillStyle = col; ctx.fillRect(rp.rx - wdt / 2, rp.ry - 52, 3, 17);
@@ -1053,10 +1155,10 @@ function drawPlayer(rp, t) {
   }
   // chat bubble
   const bub = chatBubble.get(rp.id);
-  if (bub && performance.now() < bub.until) {
+  if (bub && t < bub.until) {
     ctx.font = '600 12px Outfit, sans-serif'; ctx.textAlign = 'center';
-    const wdt = Math.min(190, ctx.measureText(bub.text).width + 16);
-    const bx = clamp(rp.rx, ...[0, 0].map((v, i) => i === 0 ? wdt / 2 + 4 : WORLD_W - wdt / 2 - 4));
+    const wdt = Math.min(190, cachedTextWidth(bub.text, 'c:') + 16);
+    const bx = clamp(rp.rx, wdt / 2 + 4, WORLD_W - wdt / 2 - 4);
     ctx.fillStyle = 'rgba(250,246,230,0.96)';
     ctx.fillRect(bx - wdt / 2, rp.ry - 92, wdt, 22);
     ctx.beginPath(); ctx.moveTo(rp.rx - 5, rp.ry - 70); ctx.lineTo(rp.rx + 5, rp.ry - 70); ctx.lineTo(rp.rx, rp.ry - 62); ctx.closePath(); ctx.fill();
@@ -1066,10 +1168,24 @@ function drawPlayer(rp, t) {
 
 // ---------- Main loop ----------
 let lastT = performance.now(), inputAcc = 0, minimapAcc = 0, ambientAcc = 0;
+let frameEmaMs = 16.7, adaptiveCooldown = 0;
+const menuPickups = { mapId: null, list: [] };
+const hudCache = { timer: '', phase: '', warn: null, startHidden: null, startText: '', timerPct: -1,
+  pcName: '', pcColor: -1, pcKd: '', hp: -1, hpClass: null, lowhp: null, rollPct: -1, rollReady: null, podiumSec: -1 };
 function frame(now) {
   requestAnimationFrame(frame);
-  const dt = clamp((now - lastT) / 1000, 0, 0.05); lastT = now;
+  const rawMs = now - lastT;
+  const dt = clamp(rawMs / 1000, 0, 0.05); lastT = now;
   const t = now;
+  if (resizePending) { resizePending = false; resize(); }
+  // Adaptive resolution: if the sustained frame time is well below target,
+  // step the internal scale down (fewer pixels to shade); recover when fast.
+  if (rawMs > 0 && rawMs < 250) frameEmaMs = frameEmaMs * 0.95 + rawMs * 0.05;
+  if (--adaptiveCooldown <= 0) {
+    if (frameEmaMs > 27 && RES > RES_MIN) { RES = Math.max(RES_MIN, RES - 0.07); applyCanvasSize(); adaptiveCooldown = 120; }
+    else if (frameEmaMs < 12 && RES < RES_BASE) { RES = Math.min(RES_BASE, RES + 0.04); applyCanvasSize(); adaptiveCooldown = 180; }
+    else adaptiveCooldown = 45;
+  }
 
   // --- local prediction (own player)
   const typing = document.activeElement === el.chatInput;
@@ -1079,7 +1195,7 @@ function frame(now) {
     // mouse aim -> world
     const mwx = cam.x + (mouse.x - cssW / 2) / zoom;
     const mwy = cam.y + (mouse.y - cssH / 2) / zoom;
-    if (touchAim.active && Math.hypot(touchAim.x, touchAim.y) > 0.15) aimAngle = Math.atan2(touchAim.y, touchAim.x);
+    if (touchAim.active && (touchAim.x * touchAim.x + touchAim.y * touchAim.y) > 0.0225) aimAngle = Math.atan2(touchAim.y, touchAim.x);
     else if (mouseSeen) aimAngle = Math.atan2(mwy - predicted.y, mwx - predicted.x); // mouse aim works on touchscreen laptops too; sticks take precedence while held
     const mv = moveInputVector();
     const wid = effectiveWeapon();
@@ -1094,7 +1210,7 @@ function frame(now) {
       if (wp0 && (wp0.auto || wp0.melee)) toggleFire = true;
       else { const period = 1000 / (wp0?.fireRate || 2); toggleFire = (t % period) < Math.min(110, period * 0.45); }
     }
-    firing = (mouse.down || holdKeyFire || toggleFire || (touchAim.active && Math.hypot(touchAim.x, touchAim.y) > 0.45)) && !typing && me?.alive && phase === 'playing';
+    firing = (mouse.down || holdKeyFire || toggleFire || (touchAim.active && (touchAim.x * touchAim.x + touchAim.y * touchAim.y) > 0.2025)) && !typing && me?.alive && phase === 'playing';
     const rolling = t < localRollUntil;
     if (me?.alive && wasAlive !== false) {
       let vx, vy;
@@ -1105,9 +1221,8 @@ function frame(now) {
       }
       if (me.alive || phase !== 'playing') {
         moveCircle(predicted, vx * dt, vy * dt, 16);
-        const moved = Math.hypot(vx, vy) * dt;
-        stepAcc += moved;
-        if (stepAcc > 62 && Math.hypot(mv.x, mv.y) > 0.1) { stepAcc = 0; sfx.footstep(); }
+        stepAcc += Math.sqrt(vx * vx + vy * vy) * dt;
+        if (stepAcc > 62 && (mv.x * mv.x + mv.y * mv.y) > 0.01) { stepAcc = 0; sfx.footstep(); }
       }
     }
     // local cosmetic shots (responsive muzzle/recoil/sound) — result still server-authoritative
@@ -1165,18 +1280,21 @@ function frame(now) {
   ctx.setTransform(scale, 0, 0, scale, bw / 2 - cam.x * scale + shX * scale, bh / 2 - cam.y * scale + shY * scale);
   const vx0 = cam.x - viewW / 2 - 90, vy0 = cam.y - viewH / 2 - 90, vx1 = cam.x + viewW / 2 + 90, vy1 = cam.y + viewH / 2 + 90;
   const inView = (x, y, pad = 60) => x > vx0 - pad && x < vx1 + pad && y > vy0 - pad && y < vy1 + pad;
+  const rectInView = (x, y, w, h, pad = 0) => x + w > vx0 - pad && x < vx1 + pad && y + h > vy0 - pad && y < vy1 + pad;
 
-  // ground (sub-rect blit)
-  ctx.drawImage(ground, clamp(vx0, 0, WORLD_W), clamp(vy0, 0, WORLD_H),
-    clamp(vx1 - vx0, 0, WORLD_W), clamp(vy1 - vy0, 0, WORLD_H),
-    clamp(vx0, 0, WORLD_W), clamp(vy0, 0, WORLD_H), clamp(vx1 - vx0, 0, WORLD_W), clamp(vy1 - vy0, 0, WORLD_H));
+  // ground (sub-rect blit of the visible portion only)
+  {
+    const gx0 = clamp(vx0, 0, WORLD_W), gy0 = clamp(vy0, 0, WORLD_H);
+    const gw = clamp(vx1, 0, WORLD_W) - gx0, gh = clamp(vy1, 0, WORLD_H) - gy0;
+    if (gw > 0 && gh > 0) ctx.drawImage(ground, gx0, gy0, gw, gh, gx0, gy0, gw, gh);
+  }
 
+  lightSpots.length = 0;
   // terrain feature life: pond/ice sparkles, lava glow + rising embers
-  const featureLights = [];
   for (const f of (getMapData()?.features || [])) {
     if (!inView(f.x, f.y, Math.max(f.rx, f.ry) + 60)) continue;
     if (f.kind === 'lava') {
-      featureLights.push({ x: f.x, y: f.y, r: Math.max(f.rx, f.ry) * 1.25, color: '#ff7a2a', flicker: true });
+      addLight(f.x, f.y, Math.max(f.rx, f.ry) * 1.25, '#ff7a2a', 2);
       if (Math.random() < 0.4) spawn({ x: f.x + rand(-f.rx, f.rx) * 0.8, y: f.y + rand(-f.ry, f.ry) * 0.6, vx: rand(-8, 8), vy: rand(-70, -30), life: rand(0.7, 1.6), max: 1.6, size: rand(2.5, 5), color: Math.random() < 0.5 ? '#ffb35c' : '#ff8a2a', grav: -30, drag: 0.4, type: 'spark', rot: 0, vr: 0 });
     } else {
       ctx.fillStyle = 'rgba(255,255,255,0.5)';
@@ -1189,48 +1307,74 @@ function frame(now) {
     }
   }
 
-  // pickups
-  const snapPickups = joined && latestSnap ? latestSnap.pickups : pickupDefs.map(d => ({ ...d, active: true, respawnIn: 0 }));
-  const lightSpots = [...featureLights]; // {x,y,r,color,flicker}
+  // pickups (menu demo uses static defs — cache the mapped list per map instead of per frame)
+  let snapPickups;
+  if (joined && latestSnap) snapPickups = latestSnap.pickups;
+  else {
+    if (menuPickups.mapId !== clientMapId) {
+      menuPickups.mapId = clientMapId;
+      menuPickups.list = pickupDefs.map(d => ({ ...d, active: true, respawnIn: 0 }));
+    }
+    snapPickups = menuPickups.list;
+  }
   for (const pk of snapPickups) {
     if (!inView(pk.x, pk.y, 90)) continue;
     drawPickup(pk, t, pickupDefs[pk.id]);
-    if (pk.active) lightSpots.push({ x: pk.x, y: pk.y - 6, r: pk.kind === 'herb' ? 70 : 95, color: pk.kind === 'herb' ? '#7df0a0' : '#ffb35c', pulse: true });
+    if (pk.active) addLight(pk.x, pk.y - 6, pk.kind === 'herb' ? 70 : 95, pk.kind === 'herb' ? '#7df0a0' : '#ffb35c', 1);
   }
-  // decor
-  for (const d of decors) if (inView(d.x, d.y, 50)) drawDeco(d, t);
-  // tree shadows + trunks (drawn before entities)
-  for (const tr of trees) {
-    if (!inView(tr.x, tr.y, 80)) continue;
-    const spr = getTreeSprite(tr.seed, clientTheme);
-    const sw = 108 * tr.scale;
-    ctx.fillStyle = 'rgba(0,0,0,0.28)';
-    ctx.beginPath(); ctx.ellipse(tr.x + 12, tr.y + 6, 30 * tr.scale, 10, 0, 0, 7); ctx.fill();
-    ctx.drawImage(spr, tr.x - sw / 2, tr.y - sw + 14 * tr.scale, sw, sw);
+  // decor (baked sprites; sway re-applied as a whole-sprite offset)
+  for (let di = 0; di < decors.length; di++) {
+    const d = decors[di];
+    if (!inView(d.x, d.y, 50)) continue;
+    const sp = getDecorSprite(d, di);
+    const sway = (d.type === 'bush' || d.type === 'flower') ? Math.sin(t / 900 + d.seed) * 1.5 : 0;
+    ctx.drawImage(sp.c, d.x - sp.ox + sway, d.y - sp.oy);
+  }
+  // tree shadows + trunks (drawn before entities); remember visible trees for the canopy pass
+  visibleTrees.length = 0; visibleTreeSprites.length = 0;
+  {
+    const table = treeSpriteTable[clientTheme] || treeSpriteTable.jungle;
+    for (const tr of trees) {
+      if (!inView(tr.x, tr.y, 80)) continue;
+      const spr = table[Math.abs(Math.floor(tr.seed)) % 3];
+      visibleTrees.push(tr); visibleTreeSprites.push(spr);
+      const sw = 108 * tr.scale;
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath(); ctx.ellipse(tr.x + 12, tr.y + 6, 30 * tr.scale, 10, 0, 0, 7); ctx.fill();
+      ctx.drawImage(spr, tr.x - sw / 2, tr.y - sw + 14 * tr.scale, sw, sw);
+    }
   }
 
-  // y-sorted drawables: walls + players + torches
-  const draws = [];
-  walls.forEach((w, i) => { if (inView(w.x + w.w / 2, w.y + w.h / 2, Math.max(w.w, w.h) / 2 + 60)) draws.push({ y: w.y + w.h, fn: () => drawWall(w, i) }); });
-  for (const rp of renderPlayers) if (rp.alive) draws.push({ y: rp.ry + 20, fn: () => drawPlayer(rp, t) });
+  // y-sorted drawables: walls + players + torches (pooled items, no per-frame closures)
+  frameWeapon = joined ? effectiveWeapon() : null;
+  drawList.length = 0;
+  for (let wi = 0; wi < walls.length; wi++) {
+    const w = walls[wi];
+    if (rectInView(w.x, w.y, w.w, w.h, 80)) pushDraw(w.y + w.h, 0, w, wi);
+  }
+  for (const rp of renderPlayers) if (rp.alive) pushDraw(rp.ry + 20, 1, rp, 0);
   for (const tc of torches) {
     if (!inView(tc.x, tc.y, 50)) continue;
-    draws.push({ y: tc.y + 17, fn: () => {
-      const f = Math.floor(t / 160) % 3;
-      const spr = torchFrames[f];
-      ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(tc.x, tc.y + 9, 11, 4, 0, 0, 7); ctx.fill();
-      ctx.drawImage(spr, tc.x - 15, tc.y - 22, 30, 45);
-    }});
-    lightSpots.push({ x: tc.x, y: tc.y - 12, r: 128 + Math.sin(t / 130 + tc.x) * 14, color: '#ffb35c', flicker: true });
+    pushDraw(tc.y + 17, 2, tc, 0);
+    addLight(tc.x, tc.y - 12, 128 + Math.sin(t / 130 + tc.x) * 14, '#ffb35c', 2);
   }
   // dais flames handled by centre pickup light
-  draws.sort((a, b) => a.y - b.y);
-  for (const d of draws) d.fn();
+  drawList.sort((a, b) => a.y - b.y);
+  for (const d of drawList) {
+    if (d.kind === 0) drawWall(d.ref, d.idx);
+    else if (d.kind === 1) drawPlayer(d.ref, t);
+    else {
+      const tc = d.ref;
+      const spr = torchFrames[Math.floor(t / 160) % 3];
+      ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(tc.x, tc.y + 9, 11, 4, 0, 0, 7); ctx.fill();
+      ctx.drawImage(spr, tc.x - 15, tc.y - 22, 30, 45);
+    }
+  }
 
   // melee slashes
   for (let i = slashes.length - 1; i >= 0; i--) {
     const s = slashes[i], age = t - s.t;
-    if (age > 190) { slashes.splice(i, 1); continue; }
+    if (age > 190) { swapRemove(slashes, i); continue; }
     const p = age / 190;
     ctx.strokeStyle = `rgba(255,255,240,${1 - p})`; ctx.lineWidth = 7;
     ctx.beginPath(); ctx.arc(s.x, s.y, 46, s.angle - 0.9 + p * 0.7, s.angle + 0.5 + p * 0.7); ctx.stroke();
@@ -1246,14 +1390,14 @@ function frame(now) {
       if (!inView(px, py, 40)) continue;
       const wp = WEAPONS[pr.weapon];
       if (pr.explosive) {
-        ctx.drawImage(glowSprite('#ff8a2a'), px - 30, py - 30, 60, 60);
+        ctx.drawImage(GLOW_ORANGE, px - 30, py - 30, 60, 60);
         ctx.fillStyle = '#fff3b0'; ctx.beginPath(); ctx.arc(px, py, 5.5, 0, 7); ctx.fill();
         ctx.fillStyle = '#ffb35c'; ctx.beginPath(); ctx.arc(px, py, 8.5, 0, 7); ctx.globalAlpha = 0.55; ctx.fill(); ctx.globalAlpha = 1;
         if (Math.random() < 0.5) spawn({ x: px, y: py, vx: rand(-18, 18), vy: rand(-26, -6), life: rand(0.3, 0.6), max: 0.6, size: rand(3, 6), color: 'rgba(160,150,140,0.8)', grav: -60, drag: 1.5, type: 'spark', rot: 0, vr: 0 });
-        lightSpots.push({ x: px, y: py, r: 95, color: '#ff9d3c' });
+        addLight(px, py, 95, '#ff9d3c', 0);
       } else {
         const a = Math.atan2(pr.vy, pr.vx);
-        const tl = clamp(Math.hypot(pr.vx, pr.vy) * 0.035, 10, 34);
+        const tl = clamp(Math.sqrt(pr.vx * pr.vx + pr.vy * pr.vy) * 0.035, 10, 34);
         ctx.strokeStyle = wp.tracer; ctx.lineWidth = pr.weapon === 'crossbow' ? 4 : 3; ctx.lineCap = 'round';
         ctx.beginPath(); ctx.moveTo(px - Math.cos(a) * tl, py - Math.sin(a) * tl); ctx.lineTo(px, py); ctx.stroke();
         ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(px, py, pr.weapon === 'crossbow' ? 3.4 : 2.4, 0, 7); ctx.fill();
@@ -1264,7 +1408,7 @@ function frame(now) {
   // muzzle flashes
   for (let i = flashes.length - 1; i >= 0; i--) {
     const f = flashes[i], age = t - f.t;
-    if (age > 70) { flashes.splice(i, 1); continue; }
+    if (age > 70) { swapRemove(flashes, i); continue; }
     const big = f.weapon === 'blunderbuss' ? 30 : f.weapon === 'flintlock' ? 22 : 16;
     ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.angle + rand(-0.2, 0.2));
     ctx.globalCompositeOperation = 'lighter';
@@ -1274,14 +1418,14 @@ function frame(now) {
     ctx.beginPath(); ctx.moveTo(4, -7); ctx.lineTo(big * 0.7, 0); ctx.lineTo(4, 7); ctx.closePath(); ctx.fill();
     ctx.fillStyle = '#fffbe8'; ctx.beginPath(); ctx.arc(3, 0, 4.5, 0, 7); ctx.fill();
     ctx.restore();
-    lightSpots.push({ x: f.x, y: f.y, r: 80, color: '#ffd166' });
+    addLight(f.x, f.y, 80, '#ffd166', 0);
   }
 
   // particles
   for (let i = particles.length - 1; i >= 0; i--) {
     const p = particles[i];
     p.life -= dt;
-    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    if (p.life <= 0) { swapRemove(particles, i); continue; }
     p.vy += (p.grav || 0) * dt;
     const dr = Math.exp(-(p.drag || 0) * dt); p.vx *= dr; p.vy *= dr;
     p.x += p.vx * dt; p.y += p.vy * dt; p.rot += (p.vr || 0) * dt;
@@ -1300,25 +1444,25 @@ function frame(now) {
   // rings (age clamped: frame timestamps can lag event timestamps slightly → negative ages)
   for (let i = rings.length - 1; i >= 0; i--) {
     const r = rings[i], age = Math.max(0, (t - r.t) / 420);
-    if (age >= 1) { rings.splice(i, 1); continue; }
+    if (age >= 1) { swapRemove(rings, i); continue; }
     ctx.strokeStyle = r.color; ctx.globalAlpha = 1 - age; ctx.lineWidth = 4 * (1 - age) + 1;
     ctx.beginPath(); ctx.arc(r.x, r.y, 12 + age * r.r, 0, 7); ctx.stroke(); ctx.globalAlpha = 1;
   }
   for (let i = explosionsFx.length - 1; i >= 0; i--) {
     const e = explosionsFx[i], age = Math.max(0, (t - e.t) / 380);
-    if (age >= 1) { explosionsFx.splice(i, 1); continue; }
+    if (age >= 1) { swapRemove(explosionsFx, i); continue; }
     ctx.globalCompositeOperation = 'lighter';
     ctx.globalAlpha = 1 - age;
     const s = 120 + age * 220;
-    ctx.drawImage(glowSprite('#ff9d3c'), e.x - s / 2, e.y - s / 2, s, s);
+    ctx.drawImage(GLOW_EXPLOSION, e.x - s / 2, e.y - s / 2, s, s);
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
-    lightSpots.push({ x: e.x, y: e.y, r: 240 * (1 - age * 0.4), color: '#ffb35c' });
+    addLight(e.x, e.y, 240 * (1 - age * 0.4), '#ffb35c', 0);
   }
   // floaters
   ctx.textAlign = 'center';
   for (let i = floaters.length - 1; i >= 0; i--) {
     const f = floaters[i], age = Math.max(0, (t - f.t) / 1000);
-    if (age > 1) { floaters.splice(i, 1); continue; }
+    if (age > 1) { swapRemove(floaters, i); continue; }
     ctx.globalAlpha = 1 - age * age;
     ctx.font = `800 ${f.size}px Outfit, sans-serif`;
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillText(f.text, f.x + 1.5, f.y - age * 46 + 1.5);
@@ -1326,19 +1470,18 @@ function frame(now) {
     ctx.globalAlpha = 1;
   }
 
-  // tree canopies (overlay — jungle depth)
-  for (const tr of trees) {
-    if (!inView(tr.x, tr.y, 80)) continue;
-    const spr = getTreeSprite(tr.seed, clientTheme);
+  // tree canopies (overlay — jungle depth) — reuse this frame's culled tree list
+  for (let ti = 0; ti < visibleTrees.length; ti++) {
+    const tr = visibleTrees[ti];
     const sw = 108 * tr.scale;
     const sway = Math.sin(t / 1400 + tr.seed) * 2.5;
     ctx.globalAlpha = 0.88;
-    ctx.drawImage(spr, tr.x - sw / 2 + sway, tr.y - sw + 14 * tr.scale - Math.abs(sway) * 0.4, sw, sw);
+    ctx.drawImage(visibleTreeSprites[ti], tr.x - sw / 2 + sway, tr.y - sw + 14 * tr.scale - Math.abs(sway) * 0.4, sw, sw);
     ctx.globalAlpha = 1;
   }
 
   // player light
-  if (joined && predictedInit) lightSpots.push({ x: predicted.x, y: predicted.y, r: 265, color: '#ffe9b8' });
+  if (joined && predictedInit) addLight(predicted.x, predicted.y, 265, '#ffe9b8', 0);
   // muzzle sunrifle existing flashes already included
 
   // --- lighting pass (screen space)
@@ -1349,10 +1492,12 @@ function frame(now) {
   lctx.fillStyle = 'rgba(6, 12, 30, 0.44)';
   lctx.fillRect(0, 0, bw, bh);
   lctx.globalCompositeOperation = 'destination-out';
-  const toScreen = (x, y) => [(x - cam.x) * scale + bw / 2 + shX * scale, (y - cam.y) * scale + bh / 2 + shY * scale];
+  // Screen positions computed once here and reused by the additive pass below.
   for (const s of lightSpots) {
-    const [sx, sy] = toScreen(s.x, s.y);
+    const sx = (s.x - cam.x) * scale + bw / 2 + shX * scale;
+    const sy = (s.y - cam.y) * scale + bh / 2 + shY * scale;
     const r = Math.max(0.01, s.r * scale);
+    s.sx = sx; s.sy = sy; s.sr = r;
     if (sx < -r || sx > bw + r || sy < -r || sy > bh + r) continue;
     const strength = s.pulse ? 0.62 + Math.sin(t / 300 + s.x) * 0.12 : s.flicker ? 0.72 : 0.85;
     const gr = lctx.createRadialGradient(sx, sy, 4, sx, sy, r);
@@ -1362,17 +1507,17 @@ function frame(now) {
     lctx.fillStyle = gr;
     lctx.beginPath(); lctx.arc(sx, sy, r, 0, 7); lctx.fill();
   }
+  lctx.globalAlpha = 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(lightCanvas, 0, 0);
   // additive warm glows
   ctx.globalCompositeOperation = 'lighter';
   for (const s of lightSpots) {
-    if (s.r < 90) continue;
-    const [sx, sy] = toScreen(s.x, s.y);
-    const r = Math.max(0.01, s.r * scale * 1.15);
-    if (sx < -r || sx > bw + r || sy < -r || sy > bh + r) continue;
+    if (s.r < 90 || s.sx === undefined) continue;
+    const r = s.sr * 1.15;
+    if (s.sx < -r || s.sx > bw + r || s.sy < -r || s.sy > bh + r) continue;
     ctx.globalAlpha = s.flicker ? 0.16 : 0.13;
-    ctx.drawImage(glowSprite(s.color === '#7df0a0' ? '#57e389' : '#ffb35c'), sx - r / 2, sy - r / 2, r, r);
+    ctx.drawImage(s.color === '#7df0a0' ? GLOW_GREEN : GLOW_WARM, s.sx - r / 2, s.sy - r / 2, r, r);
   }
   ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
 
@@ -1388,56 +1533,67 @@ function frame(now) {
   // crosshair warmth at mouse for player light handled in lighting
 
   // ===== HUD updates =====
+  // Every DOM write is change-gated: at 60+ fps, unconditional text/style writes
+  // force layout/paint churn even when the displayed value hasn't moved.
   if (joined && latestSnap) {
     // timer
     const tl = latestSnap.timeLeft;
-    el.timer.textContent = Math.floor(tl / 60) + ':' + String(tl % 60).padStart(2, '0');
-    el.timer.classList.toggle('warn', phase === 'playing' && tl <= 30);
-    el.phaseLabel.textContent = phase === 'playing' ? 'DEATHMATCH' : phase === 'countdown' ? 'GET READY…' : phase === 'ended' ? 'FINISH!' : (tl === 0 ? 'LOBBY · PRESS START' : 'LOBBY');
-    if (phase === 'lobby') { el.startBtn.classList.remove('hidden'); el.startBtn.textContent = '▶ START MATCH NOW'; }
-    else if (phase === 'ended') { el.startBtn.classList.remove('hidden'); el.startBtn.textContent = '⏭ NEXT MAP NOW'; }
-    else el.startBtn.classList.add('hidden');
+    const timerTxt = Math.floor(tl / 60) + ':' + String(tl % 60).padStart(2, '0');
+    if (timerTxt !== hudCache.timer) { hudCache.timer = timerTxt; el.timer.textContent = timerTxt; }
+    const warn = phase === 'playing' && tl <= 30;
+    if (warn !== hudCache.warn) { hudCache.warn = warn; el.timer.classList.toggle('warn', warn); }
+    const phaseTxt = phase === 'playing' ? 'DEATHMATCH' : phase === 'countdown' ? 'GET READY…' : phase === 'ended' ? 'FINISH!' : (tl === 0 ? 'LOBBY · PRESS START' : 'LOBBY');
+    if (phaseTxt !== hudCache.phase) { hudCache.phase = phaseTxt; el.phaseLabel.textContent = phaseTxt; }
+    let startHidden = true, startText = '';
+    if (phase === 'lobby') { startHidden = false; startText = '▶ START MATCH NOW'; }
+    else if (phase === 'ended') { startHidden = false; startText = '⏭ NEXT MAP NOW'; }
+    if (startHidden !== hudCache.startHidden) { hudCache.startHidden = startHidden; el.startBtn.classList.toggle('hidden', startHidden); }
+    if (!startHidden && startText !== hudCache.startText) { hudCache.startText = startText; el.startBtn.textContent = startText; }
     const total = phase === 'playing' ? matchDurationShown : Math.max(tl, 1);
-    el.timerBarFill.style.width = clamp((phase === 'playing' ? tl / total : 1) * 100, 0, 100) + '%';
+    const timerPct = Math.round(clamp((phase === 'playing' ? tl / total : 1) * 100, 0, 100) * 10) / 10;
+    if (timerPct !== hudCache.timerPct) { hudCache.timerPct = timerPct; el.timerBarFill.style.width = timerPct + '%'; }
     // player card
     if (me) {
-      el.pcName.textContent = me.name;
-      el.pcDot.style.background = PLAYER_COLORS[me.color];
-      el.pcKd.textContent = me.kills + ' / ' + me.deaths;
+      if (me.name !== hudCache.pcName) { hudCache.pcName = me.name; el.pcName.textContent = me.name; }
+      if (me.color !== hudCache.pcColor) { hudCache.pcColor = me.color; el.pcDot.style.background = PLAYER_COLORS[me.color]; }
+      const kdTxt = me.kills + ' / ' + me.deaths;
+      if (kdTxt !== hudCache.pcKd) { hudCache.pcKd = kdTxt; el.pcKd.textContent = kdTxt; }
       const hp = clamp(me.hp, 0, 100);
-      el.hpFill.style.width = hp + '%';
-      el.hpFill.className = hp > 50 ? '' : hp > 25 ? 'mid' : 'low';
-      el.hpFill.id = 'hp-fill';
-      el.hpText.textContent = hp;
-      el.lowhp.classList.toggle('on', me.alive && hp <= 32);
-      const rollLeft = clamp((localRollReadyAt - t) / 1700, 0, 1);
-      el.rollPip.style.width = ((t >= localRollReadyAt ? 1 : 1 - rollLeft) * 100) + '%';
-      el.rollPip.style.background = t >= localRollReadyAt ? '#38c6ff' : 'rgba(56,198,255,0.4)';
+      if (hp !== hudCache.hp) { hudCache.hp = hp; el.hpFill.style.width = hp + '%'; el.hpText.textContent = hp; }
+      const hpClass = hp > 50 ? '' : hp > 25 ? 'mid' : 'low';
+      if (hpClass !== hudCache.hpClass) { hudCache.hpClass = hpClass; el.hpFill.className = hpClass; }
+      const lowhpOn = me.alive && hp <= 32;
+      if (lowhpOn !== hudCache.lowhp) { hudCache.lowhp = lowhpOn; el.lowhp.classList.toggle('on', lowhpOn); }
+      const rollReady = t >= localRollReadyAt;
+      const rollFrac = rollReady ? 1 : clamp(1 - (localRollReadyAt - t) / 1700, 0, 1);
+      const rollPct = Math.round(rollFrac * 100);
+      if (rollPct !== hudCache.rollPct) { hudCache.rollPct = rollPct; el.rollPip.style.transform = `scaleX(${rollFrac})`; }
+      if (rollReady !== hudCache.rollReady) { hudCache.rollReady = rollReady; el.rollPip.style.background = rollReady ? '#38c6ff' : 'rgba(56,198,255,0.4)'; }
     }
     updateWeaponBar();
     updateLiveBoard();
     // keep an open standings overlay fresh (forced board would otherwise go stale)
-    if (!el.boardOverlay.classList.contains('hidden') && t - lastBoardRender > 500) {
+    if (t - lastBoardRender > 500 && !el.boardOverlay.classList.contains('hidden')) {
       lastBoardRender = t; renderBoardTable(el.boardTable, boardFromSnap());
     }
-    if (podiumShown) el.podiumCount.textContent = latestSnap.timeLeft;
+    if (podiumShown && tl !== hudCache.podiumSec) { hudCache.podiumSec = tl; el.podiumCount.textContent = tl; }
     if (phase === 'ended' && !podiumShown && latestSnap.you) { /* podium comes via matchEnd event */ }
-    // announce expiry
-    if (performance.now() > announceUntil) document.getElementById('announce').classList.add('hidden');
-    if (performance.now() > hitmarkUntil && el.hitmarker.className) el.hitmarker.className = '';
-    if (performance.now() > dmgDirUntil) $('dmg-dir').style.opacity = '0';
+    // announce / hitmarker / damage-direction expiry (one DOM write per event, not per frame)
+    if (announceVisible && t > announceUntil) { announceVisible = false; el.announce.classList.add('hidden'); }
+    if (hitmarkUntil && t > hitmarkUntil && el.hitmarker.className) el.hitmarker.className = '';
+    if (dmgDirVisible && t > dmgDirUntil) { dmgDirVisible = false; el.dmgDir.style.opacity = '0'; }
     // minimap ~12Hz
     minimapAcc += dt;
     if (minimapAcc > 0.08 && latestSnap) { minimapAcc = 0; drawMinimap(); }
   }
 }
 
-const mm = $('minimap').getContext('2d');
+const mm = $('minimap').getContext('2d', { alpha: false });
 const mmBg = document.createElement('canvas'); mmBg.width = 184; mmBg.height = 138;
 function drawMinimap() {
   const W = 184, H = 138, sx = W / WORLD_W, sy = H / WORLD_H;
   if (minimapDirty) { // cache the downscaled ground per map (big maps are expensive to shrink every frame)
-    const bg = mmBg.getContext('2d');
+    const bg = mmBg.getContext('2d', { alpha: false });
     bg.drawImage(ground, 0, 0, W, H);
     bg.fillStyle = 'rgba(4,10,16,0.42)'; bg.fillRect(0, 0, W, H);
     minimapDirty = false;
