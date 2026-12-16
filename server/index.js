@@ -209,7 +209,7 @@ function makePlayer(id, name, colorIdx, isBot) {
     shotSeq: 0, lastShotAt: 0, events: [], walkPhase: 0, speedNow: 0,
     aiPath: null, aiPathI: 0, aiTarget: null, aiNextThink: 0, aiStrafe: 1, aiStrafeUntil: 0,
     aiBurstUntil: 0, aiPauseUntil: 0, aiAimErr: 0, aiAimUntil: 0, aiLastSeen: null, aiLastSeenAt: 0,
-    aiStuckAt: 0, aiStuckX: 0, aiStuckY: 0, lastMsgAt: 0, lastEmptyClick: 0, inputAt: 0, lastLobbyCfgAt: 0,
+    aiStuckAt: 0, aiStuckX: 0, aiStuckY: 0, lastMsgAt: 0, lastEmptyClick: 0, inputAt: 0, lastLobbyCfgAt: 0, lastStartAt: 0,
     skill: rand(0.5, 1),
   };
   spawnPlayer(p);
@@ -538,6 +538,16 @@ function resetMatch() {
   resetPickupState();
   for (const p of players.values()) { p.kills = p.deaths = p.dmg = p.shots = p.hits = 0; spawnPlayer(p); }
 }
+// Advance to the next map: explicit queued pick wins, otherwise rotation advances.
+function advanceMap() {
+  let nextId;
+  const queued = pendingMapSelection; pendingMapSelection = null;
+  if (queued && queued !== 'rotation') nextId = queued;
+  else if (queued === 'rotation' || mapMode === 'rotation') nextId = MAP_LIST[(mapIndex + 1) % MAP_LIST.length].id;
+  else nextId = mapMode;
+  if (queued) mapMode = queued; // queued pick becomes the mode, so mapMode/mapId stay consistent next cycle
+  loadMapGame(nextId);
+}
 function setPhase(next, ms) {
   phase = next; phaseEndsAt = now() + ms;
   io.emit('phase', { phase, timeLeft: Math.round(ms / 1000), matchDuration });
@@ -553,14 +563,7 @@ setInterval(() => {
     setPhase('ended', 18000);
   }
   else if (phase === 'ended' && t >= phaseEndsAt) {
-    // Next lobby = next map: explicit queued pick wins, otherwise rotation advances.
-    let nextId;
-    const queued = pendingMapSelection; pendingMapSelection = null;
-    if (queued && queued !== 'rotation') nextId = queued;
-    else if (queued === 'rotation' || mapMode === 'rotation') nextId = MAP_LIST[(mapIndex + 1) % MAP_LIST.length].id;
-    else nextId = mapMode;
-    if (queued) mapMode = queued; // queued pick becomes the mode, so mapMode/mapId stay consistent next cycle
-    loadMapGame(nextId);
+    advanceMap();
     setPhase('lobby', 14000);
     emitLobbyInfo();
   }
@@ -706,6 +709,22 @@ io.on('connection', (socket) => {
       slot: slotRaw >= 1 && slotRaw <= 7 ? slotRaw : 0,
     };
     p.inputAt = now();
+  });
+  // Manual start: skip the lobby wait, or skip the podium wait straight to the next map.
+  socket.on('startMatch', () => {
+    const t = now();
+    if (t - p.lastStartAt < 900) return;
+    p.lastStartAt = t;
+    if (phase === 'lobby') {
+      resetMatch();
+      setPhase('countdown', 3000);
+      socket.emit('toast', '▶ Match starting…');
+    } else if (phase === 'ended') {
+      advanceMap();
+      resetMatch();
+      setPhase('countdown', 3000);
+      emitLobbyInfo();
+    }
   });
   socket.on('chat', (text) => {
     const t = now();
