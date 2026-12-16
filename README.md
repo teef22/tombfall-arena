@@ -32,7 +32,8 @@ Production (shareable): `npm run build && npm run server` → <http://localhost:
 
 Loop: **loot → hunt → don't die.** Death costs everything but your machete.
 Matches last 3/5/8 min (chosen in the menu/lobby), then podium + leaderboard,
-next map auto-starts.
+next map auto-starts. The lobby waits for the first explorer, then counts down
+— or press **▶ START MATCH NOW** to begin instantly.
 
 Weapons: Machete · Blowgun · Flintlock · Blunderbuss · Crossbow · Golden SMG ·
 Sunfire Rifle (explosive centre-fortress prize). Maps, balance and design
