@@ -1393,7 +1393,7 @@ function frame(now) {
     const tl = latestSnap.timeLeft;
     el.timer.textContent = Math.floor(tl / 60) + ':' + String(tl % 60).padStart(2, '0');
     el.timer.classList.toggle('warn', phase === 'playing' && tl <= 30);
-    el.phaseLabel.textContent = phase === 'playing' ? 'DEATHMATCH' : phase === 'countdown' ? 'GET READY…' : phase === 'ended' ? 'FINISH!' : 'LOBBY';
+    el.phaseLabel.textContent = phase === 'playing' ? 'DEATHMATCH' : phase === 'countdown' ? 'GET READY…' : phase === 'ended' ? 'FINISH!' : (tl === 0 ? 'LOBBY · PRESS START' : 'LOBBY');
     if (phase === 'lobby') { el.startBtn.classList.remove('hidden'); el.startBtn.textContent = '▶ START MATCH NOW'; }
     else if (phase === 'ended') { el.startBtn.classList.remove('hidden'); el.startBtn.textContent = '⏭ NEXT MAP NOW'; }
     else el.startBtn.classList.add('hidden');
