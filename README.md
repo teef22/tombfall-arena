@@ -24,6 +24,7 @@ Production (shareable): `npm run build && npm run server` → <http://localhost:
 | `1–7`, wheel, `Q` | Switch weapon |
 | `Space` | Dodge roll (i-frames) |
 | `T` · `Tab` · `M` | Chat · standings · mute |
+| ▶ button (top centre) | Start match now / jump to next map (skips lobby & podium waits) |
 
 Loop: **loot → hunt → don't die.** Death costs everything but your machete.
 Matches last 3/5/8 min (chosen in the menu/lobby), then podium + leaderboard,

@@ -26,6 +26,7 @@ aside as humans arrive.
 | `T` / `Enter` | Chat |
 | `Tab` | Standings |
 | `M` | Mute |
+| ▶ button (top centre, lobby/podium) | Start match now / skip straight to the next map — no waiting for timers (also the podium's "Back to the fray" button) |
 
 ## Weapons
 
