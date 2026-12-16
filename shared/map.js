@@ -36,7 +36,55 @@ export function loadMap(id) {
   const put = (arr, next) => { arr.length = 0; for (const v of next) arr.push(v); };
   put(walls, data.walls); put(trees, data.trees); put(spawns, data.spawns);
   put(pickups, data.pickups); put(torches, data.torches); put(paths, data.paths); put(zones, data.zones);
+  buildSpatialIndex();
   return data;
+}
+
+// ---------- Spatial index ----------
+// Uniform grid over walls/trees so collision, LOS and point queries only test
+// nearby geometry instead of scanning every wall/tree on the map (the hot path
+// for server ticks, bot perception and client prediction). Rebuilt in loadMap.
+const CELL = 256;
+const wallGrid = new Map();   // cell key -> wall indices (walls span every cell they overlap)
+const treeGrid = new Map();   // cell key -> tree indices (trees live in their centre cell)
+let wallStamp = new Int32Array(0);
+let stampCounter = 0;
+let maxTreeR = 0;
+const cellKey = (cx, cy) => cx * 4096 + cy;
+function nextStamp() {
+  if (++stampCounter >= 2147483000) { wallStamp.fill(0); stampCounter = 1; }
+  return stampCounter;
+}
+function buildSpatialIndex() {
+  wallGrid.clear(); treeGrid.clear();
+  wallStamp = new Int32Array(walls.length);
+  stampCounter = 0;
+  maxTreeR = 0;
+  const insert = (grid, idx, x0, y0, x1, y1) => {
+    const cx0 = Math.floor(x0 / CELL), cx1 = Math.floor(x1 / CELL);
+    const cy0 = Math.floor(y0 / CELL), cy1 = Math.floor(y1 / CELL);
+    for (let cx = cx0; cx <= cx1; cx++) for (let cy = cy0; cy <= cy1; cy++) {
+      const k = cellKey(cx, cy);
+      let arr = grid.get(k); if (!arr) { arr = []; grid.set(k, arr); }
+      arr.push(idx);
+    }
+  };
+  walls.forEach((w, i) => insert(wallGrid, i, w.x, w.y, w.x + w.w, w.y + w.h));
+  trees.forEach((t, i) => {
+    if (t.r > maxTreeR) maxTreeR = t.r;
+    const k = cellKey(Math.floor(t.x / CELL), Math.floor(t.y / CELL));
+    let arr = treeGrid.get(k); if (!arr) { arr = []; treeGrid.set(k, arr); }
+    arr.push(i);
+  });
+}
+// Visit indices stored in grid cells overlapped by AABB [x0..x1]x[y0..y1].
+function eachCell(grid, x0, y0, x1, y1, fn) {
+  const cx0 = Math.floor(x0 / CELL), cx1 = Math.floor(x1 / CELL);
+  const cy0 = Math.floor(y0 / CELL), cy1 = Math.floor(y1 / CELL);
+  for (let cx = cx0; cx <= cx1; cx++) for (let cy = cy0; cy <= cy1; cy++) {
+    const arr = grid.get(cellKey(cx, cy));
+    if (arr) for (let n = 0; n < arr.length; n++) fn(arr[n]);
+  }
 }
 
 // ---------------- Builder ----------------
@@ -446,15 +494,27 @@ loadMap('jungle');
 // ---------- Physics helpers (shared, operate on the loaded map) ----------
 export function collidesCircle(x, y, r) {
   if (x < 48 + r || y < 48 + r || x > WORLD_W - 48 - r || y > WORLD_H - 48 - r) return true;
-  for (const w of walls) {
+  const r2 = r * r;
+  const stamp = nextStamp();
+  let hit = false;
+  eachCell(wallGrid, x - r, y - r, x + r, y + r, (i) => {
+    if (hit || wallStamp[i] === stamp) return;
+    wallStamp[i] = stamp;
+    const w = walls[i];
     const cx = Math.max(w.x, Math.min(x, w.x + w.w));
     const cy = Math.max(w.y, Math.min(y, w.y + w.h));
-    if ((x - cx) ** 2 + (y - cy) ** 2 < r * r) return true;
-  }
-  for (const t of trees) {
-    if ((x - t.x) ** 2 + (y - t.y) ** 2 < (r + t.r) ** 2) return true;
-  }
-  return false;
+    const dx = x - cx, dy = y - cy;
+    if (dx * dx + dy * dy < r2) hit = true;
+  });
+  if (hit) return true;
+  const pad = r + maxTreeR;
+  eachCell(treeGrid, x - pad, y - pad, x + pad, y + pad, (i) => {
+    if (hit) return;
+    const t = trees[i];
+    const dx = x - t.x, dy = y - t.y, rr = r + t.r;
+    if (dx * dx + dy * dy < rr * rr) hit = true;
+  });
+  return hit;
 }
 // Move with axis separation + wall sliding. Mutates pos {x,y}.
 // Substepped (≤8px) so large steps (roll bursts, knockback, dt spikes) can't tunnel walls.
@@ -489,16 +549,35 @@ function segHitsRect(x1, y1, x2, y2, w) {
 export function raycastSolid(x1, y1, x2, y2) {
   if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return 0; // invalid → treated as blocked
   let best = -1;
-  for (const w of walls) {
-    if (w.kind !== 'solid') continue;
+  const stamp = nextStamp();
+  eachCell(wallGrid, Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2), (i) => {
+    if (best === 0 || wallStamp[i] === stamp) return;
+    wallStamp[i] = stamp;
+    const w = walls[i];
+    if (w.kind !== 'solid') return;
     const t = segHitsRect(x1, y1, x2, y2, w);
     if (t >= 0 && (best < 0 || t < best)) best = t;
-  }
+  });
   return best;
 }
 export function hasLOS(x1, y1, x2, y2) { return raycastSolid(x1, y1, x2, y2) < 0; }
 export function pointBlocked(x, y, pad = 0) {
-  for (const w of walls)
-    if (x > w.x - pad && x < w.x + w.w + pad && y > w.y - pad && y < w.y + w.h + pad) return true;
-  return collidesCircle(x, y, 14);
+  let blocked = false;
+  eachCell(wallGrid, x - pad, y - pad, x + pad, y + pad, (i) => {
+    if (blocked) return;
+    const w = walls[i];
+    if (x > w.x - pad && x < w.x + w.w + pad && y > w.y - pad && y < w.y + w.h + pad) blocked = true;
+  });
+  return blocked || collidesCircle(x, y, 14);
+}
+// Point inside any solid wall (or outside the playable border)? Projectiles test this per substep.
+export function pointInSolid(x, y) {
+  if (x < 48 || y < 48 || x > WORLD_W - 48 || y > WORLD_H - 48) return true;
+  let hit = false;
+  eachCell(wallGrid, x, y, x, y, (i) => {
+    if (hit) return;
+    const w = walls[i];
+    if (w.kind === 'solid' && x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h) hit = true;
+  });
+  return hit;
 }
