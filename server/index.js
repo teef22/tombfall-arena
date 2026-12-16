@@ -3,11 +3,12 @@
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import { WORLD_W, WORLD_H, walls, trees, spawns, pickups as pickupDefs, torches,
-         moveCircle, collidesCircle, hasLOS, pointBlocked, MAP_LIST, mapMeta, loadMap, getMapData } from '../shared/map.js';
+         moveCircle, collidesCircle, hasLOS, pointBlocked, pointInSolid, MAP_LIST, mapMeta, loadMap, getMapData } from '../shared/map.js';
 import { WEAPONS, WEAPON_ORDER } from '../shared/weapons.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +20,37 @@ const PLAYER_R = 16, SPEED = 242, ROLL_SPEED = 560;
 export const COLORS = ['#ff5d5d','#ffb02e','#ffe14d','#57e389','#38c6ff','#b78bff','#ff7ad9','#3ee6c4','#f2f2f2','#ff8a5c'];
 const BOT_NAMES = ['Zara Vex','Kano','Mira Sol','Old Tom','Ika','Bantu','Nova','Captain Cleo','Rook','Sable','Yara','Pacha','Drex','Luna','Kito'];
 
+// Static dist files are served from an in-memory cache (validated by mtime),
+// with ETag revalidation, gzip for text assets, and immutable caching for
+// Vite-hashed /assets/* files — repeat loads skip re-reading/re-downloading.
+const fileCache = new Map();
+async function serveFile(req, res, file, urlPath) {
+  const st = await stat(file);
+  if (!st.isFile()) throw new Error('not a file');
+  let entry = fileCache.get(file);
+  if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+    const buf = await readFile(file);
+    const ext0 = path.extname(file);
+    const compressible = ['.html', '.js', '.css', '.json', '.svg'].includes(ext0) && buf.length > 512;
+    entry = { buf, gz: compressible ? gzipSync(buf) : null, mtimeMs: st.mtimeMs, size: st.size, etag: `"${st.size}-${st.mtimeMs}"` };
+    fileCache.set(file, entry);
+  }
+  const ext = path.extname(file);
+  const mime = { '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.json':'application/json', '.svg':'image/svg+xml', '.png':'image/png', '.woff2':'font/woff2' }[ext] || 'application/octet-stream';
+  const wantGz = !!entry.gz && (req.headers['accept-encoding'] || '').includes('gzip');
+  const etag = wantGz ? entry.etag + '-gz' : entry.etag;
+  const cacheControl = urlPath.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache';
+  if ((req.headers['if-none-match'] || '').trim() === etag) {
+    res.writeHead(304, { 'ETag': etag, 'Cache-Control': cacheControl });
+    return res.end();
+  }
+  const body = wantGz ? entry.gz : entry.buf;
+  const headers = { 'Content-Type': mime, 'ETag': etag, 'Cache-Control': cacheControl, 'Content-Length': body.length };
+  if (entry.gz) headers['Vary'] = 'Accept-Encoding';
+  if (wantGz) headers['Content-Encoding'] = 'gzip';
+  res.writeHead(200, headers);
+  res.end(body);
+}
 const httpServer = createServer(async (req, res) => {
   try {
     if (req.url === '/health') {
@@ -33,16 +65,11 @@ const httpServer = createServer(async (req, res) => {
       // Missing asset (has a file extension) → real 404; extensionless paths → SPA fallback
       if (path.extname(urlPath)) { res.writeHead(404); return res.end('not found'); }
       const idx = path.join(ROOT, 'dist', 'index.html');
-      if (existsSync(idx)) { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(await readFile(idx)); }
+      if (existsSync(idx)) return serveFile(req, res, idx, '/index.html');
       res.writeHead(200, { 'Content-Type': 'text/html' });
       return res.end('<h1>Tombfall Arena</h1><p>Run <code>npm run dev</code> for the dev client, or <code>npm run build</code> then restart.</p>');
     }
-    const st = await stat(file);
-    if (!st.isFile()) throw new Error('not a file');
-    const ext = path.extname(file);
-    const mime = { '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.json':'application/json', '.svg':'image/svg+xml', '.png':'image/png', '.woff2':'font/woff2' }[ext] || 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': mime });
-    res.end(await readFile(file));
+    return serveFile(req, res, file, urlPath);
   } catch { res.writeHead(404); res.end('not found'); }
 });
 const io = new Server(httpServer, { cors: { origin: '*' } });
@@ -63,6 +90,7 @@ let mapIndex = 0;
 let mapMode = 'rotation';        // 'rotation' | specific map id
 let pendingMapSelection = null;  // queued during play, applied at next lobby
 const globalEvents = [];         // drained each snapshot
+const aliveList = [];            // scratch reused by tick's separation pass
 
 const now = () => Date.now();
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -139,6 +167,8 @@ function buildNavGraph() {
   nav.nodes.length = 0; nav.nodes.push(...kept);
   nav.index.clear();
   kept.forEach((n, i) => { if (n.i >= 0) nav.index.set(key(n.i, n.j), i); });
+  // precompute edge weights once (used by every findPath A* search)
+  for (const n of nav.nodes) n.aw = n.adj.map(a => { const dx = nav.nodes[a].x - n.x, dy = nav.nodes[a].y - n.y; return Math.sqrt(dx * dx + dy * dy); });
 }
 buildNavGraph();
 if (currentMapId !== 'jungle') loadMapGame(currentMapId); // startup map override (no players yet)
@@ -147,24 +177,63 @@ function nearestNode(x, y) {
   nav.nodes.forEach((n, i) => { const d = (n.x - x) ** 2 + (n.y - y) ** 2; if (d < bd) { bd = d; best = i; } });
   return best;
 }
+// A* over the nav graph with a binary heap. Same optimal paths as the old
+// O(N^2) linear-scan Dijkstra, but ~N log N — bot retargets no longer spike
+// the tick loop for milliseconds at a time.
 function findPath(sx, sy, tx, ty) {
+  const nodes = nav.nodes;
   const s = nearestNode(sx, sy), t = nearestNode(tx, ty);
   if (s === t) return [{ x: tx, y: ty }];
-  const dist = new Array(nav.nodes.length).fill(Infinity), prev = new Array(nav.nodes.length).fill(-1), done = new Set();
+  const tn = nodes[t];
+  const heur = (i) => { const dx = nodes[i].x - tn.x, dy = nodes[i].y - tn.y; return Math.sqrt(dx * dx + dy * dy); };
+  const dist = new Float64Array(nodes.length).fill(Infinity);
+  const prev = new Int32Array(nodes.length).fill(-1);
   dist[s] = 0;
-  while (true) {
-    let u = -1, bd = Infinity;
-    for (let i = 0; i < dist.length; i++) if (!done.has(i) && dist[i] < bd) { bd = dist[i]; u = i; }
-    if (u < 0 || u === t) break;
-    done.add(u);
-    for (const v of nav.nodes[u].adj) {
-      const nd = bd + Math.hypot(nav.nodes[v].x - nav.nodes[u].x, nav.nodes[v].y - nav.nodes[u].y);
-      if (nd < dist[v]) { dist[v] = nd; prev[v] = u; }
+  const heapN = [s], heapF = [heur(s)];
+  const heapPush = (n, f) => {
+    heapN.push(n); heapF.push(f);
+    let i = heapN.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heapF[p] <= heapF[i]) break;
+      const tn2 = heapN[p]; heapN[p] = heapN[i]; heapN[i] = tn2;
+      const tf2 = heapF[p]; heapF[p] = heapF[i]; heapF[i] = tf2;
+      i = p;
+    }
+  };
+  const heapPop = () => {
+    const topN = heapN[0], topF = heapF[0];
+    const lastN = heapN.pop(), lastF = heapF.pop();
+    if (heapN.length) {
+      heapN[0] = lastN; heapF[0] = lastF;
+      let i = 0;
+      for (;;) {
+        const l = i * 2 + 1, r = l + 1;
+        let m = i;
+        if (l < heapN.length && heapF[l] < heapF[m]) m = l;
+        if (r < heapN.length && heapF[r] < heapF[m]) m = r;
+        if (m === i) break;
+        const tn2 = heapN[m]; heapN[m] = heapN[i]; heapN[i] = tn2;
+        const tf2 = heapF[m]; heapF[m] = heapF[i]; heapF[i] = tf2;
+        i = m;
+      }
+    }
+    return [topN, topF];
+  };
+  while (heapN.length) {
+    const [u, fu] = heapPop();
+    if (fu > dist[u] + heur(u) + 1e-9) continue; // stale heap entry
+    if (u === t) break;
+    const un = nodes[u], gu = dist[u];
+    for (let k = 0; k < un.adj.length; k++) {
+      const v = un.adj[k];
+      const nd = gu + un.aw[k];
+      if (nd < dist[v] - 1e-9) { dist[v] = nd; prev[v] = u; heapPush(v, nd + heur(v)); }
     }
   }
   if (prev[t] < 0 && t !== s) return [{ x: tx, y: ty }];
   const path = []; let c = t;
-  while (c !== -1) { path.push({ x: nav.nodes[c].x, y: nav.nodes[c].y }); c = prev[c]; }
+  while (c !== -1) { path.push({ x: nodes[c].x, y: nodes[c].y }); c = prev[c]; }
   path.reverse(); path.push({ x: tx, y: ty });
   return path;
 }
@@ -185,9 +254,9 @@ function spawnPlayer(p) {
   // pick the spawn farthest from living enemies (fair respawns)
   let best = spawns[0], bs = -1;
   for (const s of spawns) {
-    let mind = 1e9;
-    for (const o of players.values()) if (o !== p && o.alive) mind = Math.min(mind, Math.hypot(o.x - s.x, o.y - s.y));
-    const score = mind + rand(0, 300);
+    let mind2 = Infinity;
+    for (const o of players.values()) if (o !== p && o.alive) { const dx = o.x - s.x, dy = o.y - s.y; mind2 = Math.min(mind2, dx * dx + dy * dy); }
+    const score = (mind2 === Infinity ? 1e6 : Math.sqrt(mind2)) + rand(0, 300);
     if (score > bs) { bs = score; best = s; }
   }
   p.x = best.x + rand(-24, 24); p.y = best.y + rand(-24, 24);
@@ -281,8 +350,9 @@ function explode(x, y, owner, weaponId) {
   globalEvents.push({ type: 'explosion', x, y, r: wp.splash });
   for (const p of players.values()) {
     if (!p.alive) continue;
-    const d = Math.hypot(p.x - x, p.y - y);
-    if (d > wp.splash + PLAYER_R) continue;
+    const dx = p.x - x, dy = p.y - y, d2 = dx * dx + dy * dy, lim = wp.splash + PLAYER_R;
+    if (d2 > lim * lim) continue;
+    const d = Math.sqrt(d2);
     if (!hasLOS(x, y, p.x, p.y) && d > 60) continue;
     const fall = Math.max(0.25, 1 - (d / (wp.splash + PLAYER_R)) * 0.75);
     const isOwner = p === owner;
@@ -312,8 +382,8 @@ function tryFire(p) {
     globalEvents.push({ type: 'swing', id: p.id, x: p.x, y: p.y, angle: p.angle, weapon: wp.id });
     for (const o of players.values()) {
       if (o === p || !o.alive) continue;
-      const d = Math.hypot(o.x - p.x, o.y - p.y);
-      if (d > wp.range + PLAYER_R + 10) continue;
+      const mdx = o.x - p.x, mdy = o.y - p.y, mr = wp.range + PLAYER_R + 10;
+      if (mdx * mdx + mdy * mdy > mr * mr) continue;
       const ang = Math.atan2(o.y - p.y, o.x - p.x);
       if (Math.abs(angDiff(ang, p.angle)) > wp.arc / 2 + 0.35) continue;
       if (!hasLOS(p.x, p.y, o.x, o.y)) continue; // solid walls block melee too (low walls don't, matching bullets)
@@ -326,7 +396,7 @@ function tryFire(p) {
     projectiles.push({
       id: ++projId, owner: p.id, weapon: wp.id,
       x: p.x + Math.cos(p.angle) * 26, y: p.y + Math.sin(p.angle) * 26,
-      vx: Math.cos(a) * wp.speed, vy: Math.sin(a) * wp.speed,
+      vx: Math.cos(a) * wp.speed, vy: Math.sin(a) * wp.speed, speed: wp.speed,
       travelled: 0, range: wp.range, dmg: wp.dmg, born: t,
       pierce: !!wp.pierce, explosive: !!wp.explosive, hitIds: new Set([p.id]),
     });
@@ -336,17 +406,13 @@ function tryFire(p) {
     setTimeout(() => { if (p.alive && p.current === wp.id && !(p.ammo[wp.id] > 0)) setWeapon(p, 'machete'); }, 60);
   }
 }
-function pointInSolid(x, y) {
-  for (const w of walls) if (w.kind === 'solid' && x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h) return true;
-  return x < 48 || y < 48 || x > WORLD_W - 48 || y > WORLD_H - 48;
-}
 function stepProjectiles(dt) {
   const subs = 3, sdt = dt / subs;
   for (let s = 0; s < subs; s++) {
     for (const pr of projectiles) {
       if (pr.dead) continue;
       pr.x += pr.vx * sdt; pr.y += pr.vy * sdt;
-      pr.travelled += Math.hypot(pr.vx, pr.vy) * sdt;
+      pr.travelled += pr.speed * sdt;
       if (pr.travelled >= pr.range) { pr.dead = true; if (pr.explosive) explode(pr.x, pr.y, players.get(pr.owner), pr.weapon); continue; }
       if (pointInSolid(pr.x, pr.y)) {
         pr.dead = true;
@@ -357,7 +423,8 @@ function stepProjectiles(dt) {
       const owner = players.get(pr.owner);
       for (const p of players.values()) {
         if (!p.alive || pr.hitIds.has(p.id)) continue;
-        if (Math.hypot(p.x - pr.x, p.y - pr.y) > PLAYER_R + 3) continue;
+        const pdx = p.x - pr.x, pdy = p.y - pr.y;
+        if (pdx * pdx + pdy * pdy > (PLAYER_R + 3) * (PLAYER_R + 3)) continue;
         pr.hitIds.add(p.id);
         const wp = WEAPONS[pr.weapon];
         let dmg = pr.dmg;
@@ -376,9 +443,9 @@ function applyPickups(p) {
   if (!p.alive) return;
   for (const pk of pickups) {
     if (!pk.active) continue;
-    const d = Math.hypot(p.x - pk.x, p.y - pk.y);
     const radius = pk.kind === 'herb' ? 42 : 50;
-    if (d > radius) continue;
+    const dx = p.x - pk.x, dy = p.y - pk.y;
+    if (dx * dx + dy * dy > radius * radius) continue;
     if (pk.kind === 'herb') {
       if (p.hp >= 100) continue;
       p.hp = Math.min(100, p.hp + 40);
@@ -400,30 +467,36 @@ function applyPickups(p) {
 
 // ---------------- Bot AI ----------------
 function bestWeaponFor(p, dist) {
-  const owned = WEAPON_ORDER.filter(id => id === 'machete' || p.ammo[id] > 0);
-  if (dist < 200 && owned.includes('blunderbuss')) return 'blunderbuss';
-  if (dist < 150 && owned.includes('smg')) return 'smg';
-  if (owned.includes('sunrifle')) return 'sunrifle';
-  if (owned.includes('crossbow')) return 'crossbow';
-  if (owned.includes('flintlock')) return 'flintlock';
-  if (owned.includes('smg')) return 'smg';
-  if (owned.includes('blowgun')) return 'blowgun';
+  const has = (id) => p.ammo[id] > 0;
+  if (dist < 200 && has('blunderbuss')) return 'blunderbuss';
+  if (dist < 150 && has('smg')) return 'smg';
+  if (has('sunrifle')) return 'sunrifle';
+  if (has('crossbow')) return 'crossbow';
+  if (has('flintlock')) return 'flintlock';
+  if (has('smg')) return 'smg';
+  if (has('blowgun')) return 'blowgun';
   return 'machete';
 }
 function botThink(p) {
   const t = now();
   // --- perception
-  let enemy = null, ed = Infinity;
+  let enemy = null, ed2 = 820 * 820;
   for (const o of players.values()) {
     if (o === p || !o.alive) continue;
-    const d = Math.hypot(o.x - p.x, o.y - p.y);
-    if (d < ed && d < 820 && hasLOS(p.x, p.y, o.x, o.y)) { enemy = o; ed = d; }
+    const dx = o.x - p.x, dy = o.y - p.y, d2 = dx * dx + dy * dy;
+    if (d2 < ed2 && hasLOS(p.x, p.y, o.x, o.y)) { enemy = o; ed2 = d2; }
   }
-  if (enemy) { p.aiLastSeen = { x: enemy.x, y: enemy.y }; p.aiLastSeenAt = t; }
+  const ed = enemy ? Math.sqrt(ed2) : Infinity;
+  if (enemy) {
+    if (p.aiLastSeen) { p.aiLastSeen.x = enemy.x; p.aiLastSeen.y = enemy.y; }
+    else p.aiLastSeen = { x: enemy.x, y: enemy.y };
+    p.aiLastSeenAt = t;
+  }
 
   // stuck detection
   if (t - p.aiStuckAt > 900) {
-    if (Math.hypot(p.x - p.aiStuckX, p.y - p.aiStuckY) < 26 && (p.moveVec.x || p.moveVec.y)) {
+    const sdx = p.x - p.aiStuckX, sdy = p.y - p.aiStuckY;
+    if (sdx * sdx + sdy * sdy < 26 * 26 && (p.moveVec.x || p.moveVec.y)) {
       p.aiPath = null; p.aiTarget = null;
       p.aiStrafe *= -1; p.aiStrafeUntil = t + 900; // combat: reverse strafe to slide around whatever blocks us (low wall/tree)
     }
@@ -443,8 +516,8 @@ function botThink(p) {
     else if (ed < ideal - 40) { mx -= Math.cos(ang) * 0.8; my -= Math.sin(ang) * 0.8; }
     if (t > p.aiStrafeUntil) { p.aiStrafe = Math.random() < 0.5 ? -1 : 1; p.aiStrafeUntil = t + rand(600, 1600); }
     mx += -Math.sin(ang) * p.aiStrafe * 0.9; my += Math.cos(ang) * p.aiStrafe * 0.9;
-    const L = Math.hypot(mx, my) || 1;
-    p.moveVec = { x: mx / L, y: my / L };
+    const L = Math.sqrt(mx * mx + my * my) || 1;
+    p.moveVec.x = mx / L; p.moveVec.y = my / L;
     // aim with skill-based error, refreshed periodically; lead a little
     if (t > p.aiAimUntil) { p.aiAimErr = (Math.random() + Math.random() - 1) * (0.16 - p.skill * 0.1); p.aiAimUntil = t + rand(250, 550); }
     const lead = ed / 900 * 0.45 * p.skill;
@@ -460,12 +533,12 @@ function botThink(p) {
   p.wantFire = false;
 
   // --- pick a destination (retarget ~0.8s or on arrival)
-  const needPath = !p.aiPath || !p.aiTarget ||
-    (Math.hypot(p.x - p.aiTarget.x, p.y - p.aiTarget.y) < 44);
+  const ndx = p.aiTarget ? p.x - p.aiTarget.x : 0, ndy = p.aiTarget ? p.y - p.aiTarget.y : 0;
+  const needPath = !p.aiPath || !p.aiTarget || (ndx * ndx + ndy * ndy < 44 * 44);
   if (needPath && t > p.aiNextThink) {
     p.aiNextThink = t + 700;
     let target = null;
-    const distTo = (x, y) => Math.hypot(p.x - x, p.y - y);
+    const distTo = (x, y) => { const dx = p.x - x, dy = p.y - y; return Math.sqrt(dx * dx + dy * dy); };
     if (p.hp < 45) {
       const herbs = pickups.filter(k => k.kind === 'herb' && k.active).sort((a, b) => distTo(a.x, a.y) - distTo(b.x, b.y));
       if (herbs[0]) target = herbs[0];
@@ -496,18 +569,22 @@ function botThink(p) {
   }
   // follow path
   if (p.aiPath && p.aiPath.length) {
-    while (p.aiPathI < p.aiPath.length - 1 && Math.hypot(p.x - p.aiPath[p.aiPathI].x, p.y - p.aiPath[p.aiPathI].y) < 30) p.aiPathI++;
+    while (p.aiPathI < p.aiPath.length - 1) {
+      const wn = p.aiPath[p.aiPathI], wdx = p.x - wn.x, wdy = p.y - wn.y;
+      if (wdx * wdx + wdy * wdy >= 30 * 30) break;
+      p.aiPathI++;
+    }
     const node = p.aiPath[Math.min(p.aiPathI, p.aiPath.length - 1)];
     const a = Math.atan2(node.y - p.y, node.x - p.x);
-    p.moveVec = { x: Math.cos(a), y: Math.sin(a) };
+    p.moveVec.x = Math.cos(a); p.moveVec.y = Math.sin(a);
     p.angle = a + Math.sin(t / 700) * 0.35; // scanning
     if (p.aiLastSeen && t - p.aiLastSeenAt < 1500) {
       p.angle = Math.atan2(p.aiLastSeen.y - p.y, p.aiLastSeen.x - p.x);
     }
   } else if (p.aiTarget) {
     const a = Math.atan2(p.aiTarget.y - p.y, p.aiTarget.x - p.x);
-    p.moveVec = { x: Math.cos(a), y: Math.sin(a) }; p.angle = a;
-  } else { p.moveVec = { x: 0, y: 0 }; }
+    p.moveVec.x = Math.cos(a); p.moveVec.y = Math.sin(a); p.angle = a;
+  } else { p.moveVec.x = 0; p.moveVec.y = 0; }
 }
 
 // ---------------- Match flow ----------------
@@ -587,18 +664,18 @@ function tick(dt) {
     else if (p.input && t - p.inputAt < 300) { // stale input (>300ms silent) is ignored: frozen clients stop moving/firing
       const inp = p.input;
       let { x: mx, y: my } = inp;
-      const L = Math.hypot(mx, my); if (L > 1) { mx /= L; my /= L; }
-      p.moveVec = { x: mx, y: my };
+      const L = Math.sqrt(mx * mx + my * my); if (L > 1) { mx /= L; my /= L; }
+      p.moveVec.x = mx; p.moveVec.y = my;
       if (typeof inp.aim === 'number') p.angle = inp.aim;
       p.wantFire = !!inp.firing;
       if (inp.roll) { p.wantRoll = true; inp.roll = false; } // consume: stored input must not re-trigger next tick
       if (inp.slot) { const id = WEAPON_ORDER[inp.slot - 1]; if (id) setWeapon(p, id); inp.slot = 0; }
     } else if (!p.isBot) {
-      p.moveVec = { x: 0, y: 0 }; p.wantFire = false;
+      p.moveVec.x = 0; p.moveVec.y = 0; p.wantFire = false;
     }
     // roll
     if (p.wantRoll && t >= p.rollReadyAt && !(t < p.rollEndAt)) {
-      const mv = p.moveVec, L = Math.hypot(mv.x, mv.y);
+      const mv = p.moveVec, L = Math.sqrt(mv.x * mv.x + mv.y * mv.y);
       if (L > 0.1) { p.rollDx = mv.x / L; p.rollDy = mv.y / L; }
       else { p.rollDx = Math.cos(p.angle); p.rollDy = Math.sin(p.angle); }
       p.rollEndAt = t + 280; p.rollReadyAt = t + 1700;
@@ -611,12 +688,13 @@ function tick(dt) {
     else {
       const slow = p.wantFire && !WEAPONS[p.current].melee ? 0.88 : 1;
       vx = p.moveVec.x * SPEED * slow; vy = p.moveVec.y * SPEED * slow;
-      p.speedNow = Math.hypot(vx, vy);
+      p.speedNow = Math.sqrt(vx * vx + vy * vy);
     }
     const ox = p.x, oy = p.y;
     moveCircle(p, vx * dt + p.kx * dt, vy * dt + p.ky * dt, PLAYER_R);
     const kdecay = Math.max(0, 1 - 7 * dt); p.kx *= kdecay; p.ky *= kdecay;
-    p.walkPhase += Math.hypot(p.x - ox, p.y - oy) * 0.09;
+    const mdx = p.x - ox, mdy = p.y - oy;
+    p.walkPhase += Math.sqrt(mdx * mdx + mdy * mdy) * 0.09;
     // firing handles semi-auto edge
     const wp = WEAPONS[p.current];
     const fireHeld = p.wantFire;
@@ -628,11 +706,14 @@ function tick(dt) {
     applyPickups(p);
   }
   // soft player separation
-  const list = [...players.values()].filter(p => p.alive);
+  const list = aliveList;
+  list.length = 0;
+  for (const p of players.values()) if (p.alive) list.push(p);
   for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
     const a = list[i], b = list[j];
-    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
-    if (d > 0.01 && d < 32) {
+    const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
+    if (d2 > 0.0001 && d2 < 32 * 32) {
+      const d = Math.sqrt(d2);
       const push = (32 - d) / 2, ux = dx / d, uy = dy / d;
       if (!collidesCircle(a.x - ux * push, a.y - uy * push, PLAYER_R)) { a.x -= ux * push; a.y -= uy * push; }
       if (!collidesCircle(b.x + ux * push, b.y + uy * push, PLAYER_R)) { b.x += ux * push; b.y += uy * push; }
@@ -646,18 +727,20 @@ setInterval(() => tick(TICK / 1000), TICK);
 // ---------------- Snapshots ----------------
 function buildSnapshot() {
   const t = now();
-  return {
-    t, phase, timeLeft: Math.max(0, Math.round((phaseEndsAt - t) / 1000)), matchDuration, mapId: currentMapId,
-    players: [...players.values()].map(p => ({
+  const snapPlayers = [];
+  for (const p of players.values()) snapPlayers.push({
       id: p.id, name: p.name, color: p.color, isBot: p.isBot,
-      x: Math.round(p.x), y: Math.round(p.y), angle: +p.angle.toFixed(3),
+      x: Math.round(p.x), y: Math.round(p.y), angle: Math.round(p.angle * 1000) / 1000,
       hp: Math.max(0, Math.round(p.hp)), alive: p.alive,
       weapon: p.current, shotSeq: p.shotSeq, firing: p.wantFire && p.alive,
       rolling: t < p.rollEndAt, invuln: t < p.invulnUntil && p.alive,
-      walkPhase: +p.walkPhase.toFixed(2), speedNow: Math.round(p.speedNow),
+      walkPhase: Math.round(p.walkPhase * 100) / 100, speedNow: Math.round(p.speedNow),
       kills: p.kills, deaths: p.deaths, respawnIn: p.alive ? 0 : Math.max(0, Math.ceil((p.respawnAt - t) / 1000)),
       streak: p.streak, dmg: Math.round(p.dmg), shots: p.shots, hits: p.hits,
-    })),
+    });
+  return {
+    t, phase, timeLeft: Math.max(0, Math.round((phaseEndsAt - t) / 1000)), matchDuration, mapId: currentMapId,
+    players: snapPlayers,
     projectiles: projectiles.map(pr => ({ id: pr.id, x: Math.round(pr.x), y: Math.round(pr.y), weapon: pr.weapon, owner: pr.owner, explosive: pr.explosive, vx: Math.round(pr.vx), vy: Math.round(pr.vy) })),
     pickups: pickups.map(pk => ({ id: pk.id, x: pk.x, y: pk.y, kind: pk.kind, weapon: pk.weapon, active: pk.active, respawnIn: pk.active ? 0 : Math.max(0, Math.round((pk.respawnAt - t) / 1000)) })),
     events: globalEvents.splice(0, globalEvents.length),
