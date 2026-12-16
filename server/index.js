@@ -554,7 +554,11 @@ function setPhase(next, ms) {
 }
 setInterval(() => {
   const t = now();
-  if (phase === 'lobby' && t >= phaseEndsAt) { resetMatch(); setPhase('countdown', 3000); }
+  if (phase === 'lobby' && t >= phaseEndsAt) {
+    // Hold in the lobby while nobody is here — a fresh server must not auto-start
+    // before the first explorer arrives. The timer (re)arms when a human joins.
+    if ([...players.values()].some(p => !p.isBot)) { resetMatch(); setPhase('countdown', 3000); }
+  }
   else if (phase === 'countdown' && t >= phaseEndsAt) { matchStartAt = t; setPhase('playing', matchDuration * 1000); io.emit('announce', { text: 'FIGHT!', sub: 'First blood wins glory — top 3 take the crown' }); }
   else if (phase === 'playing' && t >= phaseEndsAt) {
     projectiles = [];
@@ -692,6 +696,8 @@ io.on('connection', (socket) => {
   }
   const p = makePlayer(socket.id, name, pickColor(prefColor), false);
   p.socket = socket;
+  // First explorer in a held lobby arms the short auto-start grace timer (manual start still instant).
+  if (phase === 'lobby' && phaseEndsAt < now()) phaseEndsAt = now() + 10000;
   socket.emit('welcome', { id: p.id, color: p.color, phase, timeLeft: Math.max(0, Math.round((phaseEndsAt - now()) / 1000)), matchDuration, colors: COLORS.length, mapId: currentMapId, mapMode, pendingMap: pendingMapSelection });
   io.emit('announce', { text: '', sub: '', join: name + ' entered the tomb' });
   emitLobbyInfo();
