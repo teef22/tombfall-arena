@@ -1,5 +1,9 @@
 # 🏺 Tombfall Arena
 
+> [!NOTE]
+> This game was built with AI-assisted coding (Muse Ember 1.1), then reviewed,
+> tested and iterated on by hand.
+
 2D multiplayer pixel-art deathmatch in the browser. Up to 8 explorers (bots fill
 empty slots) loot 6 weapons across 4 rotating jungle / volcano / frost / desert
 maps; when the timer ends, the **top 3 take the podium**. All art, lighting and
@@ -45,8 +49,3 @@ Host runs `npm run build && npm run server` and keeps the terminal open.
 - **Public link:** port-forward TCP 3000, or a tunnel (`ngrok http 3000`)
 
 Full steps, firewall notes and troubleshooting: [`docs/HOSTING.md`](docs/HOSTING.md).
-
-## Development note
-
-Built with AI-assisted coding (Muse Ember 1.1), then reviewed, tested and
-iterated on by hand.
