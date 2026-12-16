@@ -317,7 +317,7 @@ const el = {};
  'respawn','respawn-sub','respawn-bar','respawn-count','board-overlay','board-table','podium','podium-cards','podium-table',
  'podium-count','toast','chat-log','chat-input','chat-wrap','menu-status','play-btn','name-input','dmg-vignette','lowhp','touch-ui']
  .forEach(id => { const key = id.replace(/-([a-z])/g, (_, c) => c.toUpperCase()); el[key] = $(id); el[id] = $(id); });
-el.timerBarFill = $('timer-bar-fill'); el.phaseLabel = $('phase-label'); el.pcName = $('pc-name'); el.pcDot = $('pc-dot'); el.pcKd = $('pc-kd');
+el.timerBarFill = $('timer-bar-fill'); el.phaseLabel = $('phase-label'); el.pcName = $('pc-name'); el.pcDot = $('pc-dot'); el.pcKd = $('pc-kd'); el.startBtn = $('start-btn');
 el.hpFill = $('hp-fill'); el.hpText = $('hp-text'); el.rollPip = $('roll-fill'); el.weaponBar = $('weapon-bar');
 el.respawnSub = $('respawn-sub'); el.respawnBar = $('respawn-bar'); el.respawnCount = $('respawn-count');
 el.boardTable = $('board-table'); el.podiumCards = $('podium-cards'); el.podiumTable = $('podium-table'); el.podiumCount = $('podium-count');
@@ -486,7 +486,8 @@ syncMapButtons();
 el.menuStatus.textContent = 'The tomb is calling… bots are already fighting inside.';
 el.playBtn.addEventListener('click', enterGame);
 el.nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') enterGame(); });
-$('again-btn').addEventListener('click', () => { hidePodium(); sfx.ui(); });
+$('again-btn').addEventListener('click', () => { hidePodium(); sfx.ui(); if (socket && joined) socket.emit('startMatch'); });
+el.startBtn.addEventListener('click', () => { initAudio(); sfx.ui(); if (socket && joined) socket.emit('startMatch'); });
 $('mute-btn').addEventListener('click', toggleMute);
 $('scores-btn').addEventListener('click', () => { boardForced = !boardForced; el.boardOverlay.classList.toggle('hidden', !(boardForced)); if (boardForced && latestSnap) renderBoardTable(el.boardTable, boardFromSnap()); });
 el.boardOverlay.addEventListener('click', () => { boardForced = false; el.boardOverlay.classList.add('hidden'); });
@@ -1393,6 +1394,9 @@ function frame(now) {
     el.timer.textContent = Math.floor(tl / 60) + ':' + String(tl % 60).padStart(2, '0');
     el.timer.classList.toggle('warn', phase === 'playing' && tl <= 30);
     el.phaseLabel.textContent = phase === 'playing' ? 'DEATHMATCH' : phase === 'countdown' ? 'GET READY…' : phase === 'ended' ? 'FINISH!' : 'LOBBY';
+    if (phase === 'lobby') { el.startBtn.classList.remove('hidden'); el.startBtn.textContent = '▶ START MATCH NOW'; }
+    else if (phase === 'ended') { el.startBtn.classList.remove('hidden'); el.startBtn.textContent = '⏭ NEXT MAP NOW'; }
+    else el.startBtn.classList.add('hidden');
     const total = phase === 'playing' ? matchDurationShown : Math.max(tl, 1);
     el.timerBarFill.style.width = clamp((phase === 'playing' ? tl / total : 1) * 100, 0, 100) + '%';
     // player card

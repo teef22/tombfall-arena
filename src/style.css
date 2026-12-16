@@ -61,6 +61,9 @@ button { font-family: inherit; }
 @keyframes blink { 50% { opacity: .45; } }
 #timer-bar { height: 5px; background: rgba(255,255,255,.12); border-radius: 3px; overflow: hidden; }
 #timer-bar-fill { height: 100%; width: 100%; background: linear-gradient(90deg, var(--green), var(--gold), var(--gold2)); transition: width .3s linear; }
+#start-btn { margin-top: 9px; width: 100%; padding: 8px 10px; font-size: 12.5px; font-weight: 800; letter-spacing: .6px; color: #241a03; background: linear-gradient(180deg, #ffd977, #e8a93c); border: none; border-radius: 9px; cursor: pointer; box-shadow: 0 3px 0 #9a6a1c, 0 6px 14px rgba(0,0,0,.4); animation: lowhpPulse 1.6s ease-in-out infinite; }
+#start-btn:hover { filter: brightness(1.08); }
+#start-btn:active { transform: translateY(2px); box-shadow: 0 1px 0 #9a6a1c; }
 
 #killfeed { position: absolute; top: 14px; left: 14px; display: flex; flex-direction: column; gap: 5px; max-width: 340px; }
 .kf-item { background: var(--panel); border: 1px solid rgba(255,255,255,.12); border-radius: 9px; padding: 5px 11px; font-size: 13px; font-weight: 600; backdrop-filter: blur(6px); animation: kfIn .25s ease-out; }
