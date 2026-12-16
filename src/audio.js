@@ -1,11 +1,12 @@
 // Procedural WebAudio SFX + jungle ambience. No audio assets.
-let ctx = null, master = null, muted = false, ambientOn = false;
+let ctx = null, master = null, muted = false, ambientOn = false, sharedNoise = null;
 
 export function initAudio() {
   if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
   try {
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     master = ctx.createGain(); master.gain.value = 0.5; master.connect(ctx.destination);
+    sharedNoise = noiseBuffer(2); // one reused noise buffer for every shot/impact burst
     startAmbience();
   } catch { /* audio unavailable */ }
 }
@@ -23,7 +24,9 @@ function burst({ dur = 0.15, type = 'noise', freq = 800, endFreq = null, vol = 0
   const t = ctx.currentTime;
   let src;
   if (type === 'noise') {
-    src = ctx.createBufferSource(); src.buffer = noiseBuffer(dur + 0.05);
+    src = ctx.createBufferSource();
+    if (!sharedNoise) sharedNoise = noiseBuffer(2);
+    src.buffer = sharedNoise; // random start offset avoids identical bursts machine-gunning
     const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = q;
     f.frequency.setValueAtTime(freq, t);
     if (endFreq) f.frequency.exponentialRampToValueAtTime(Math.max(30, endFreq), t + dur);
@@ -39,7 +42,8 @@ function burst({ dur = 0.15, type = 'noise', freq = 800, endFreq = null, vol = 0
     g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
     src.connect(g); g.connect(master);
   }
-  src.start(t); src.stop(t + dur + 0.05);
+  if (type === 'noise') src.start(t, Math.random() * 1.2, dur + 0.05); else src.start(t);
+  src.stop(t + dur + 0.05);
 }
 function tone(freq, dur, vol, type = 'sine', when = 0, slideTo = null) {
   if (!ctx || muted) return;
