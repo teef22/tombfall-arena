@@ -45,3 +45,8 @@ Host runs `npm run build && npm run server` and keeps the terminal open.
 - **Public link:** port-forward TCP 3000, or a tunnel (`ngrok http 3000`)
 
 Full steps, firewall notes and troubleshooting: [`docs/HOSTING.md`](docs/HOSTING.md).
+
+## Development note
+
+Built with AI-assisted coding (Muse Ember 1.1), then reviewed, tested and
+iterated on by hand.
