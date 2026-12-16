@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Tombfall Arena — Jungle Deathmatch</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏺</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Outfit:wght@400;500;600;700;800&family=Press+Start+2P&display=swap" rel="stylesheet">
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="vignette"></div>
+<div id="dmg-vignette"></div>
+<div id="lowhp"></div>
+
+<!-- ======= MAIN MENU ======= -->
+<div id="menu">
+  <div class="menu-card">
+    <div class="logo-sub">☀ JUNGLE DEATHMATCH ☀</div>
+    <h1 class="logo">TOMB<span>FALL</span></h1>
+    <div class="logo-tag">Conquer the temple. Loot the tombs. Last explorer standing takes the crown.</div>
+
+    <label class="flabel" for="name-input">EXPLORER NAME</label>
+    <input id="name-input" maxlength="16" placeholder="e.g. Zara Vex" autocomplete="off" />
+
+    <label class="flabel">COLOUR</label>
+    <div id="color-row"></div>
+
+    <label class="flabel">MATCH LENGTH</label>
+    <div id="duration-row">
+      <button data-dur="180">3 min</button>
+      <button data-dur="300" class="sel">5 min</button>
+      <button data-dur="480">8 min</button>
+    </div>
+
+    <label class="flabel">MAP — NEXT MATCH</label>
+    <div id="map-row"></div>
+    <div id="map-info"></div>
+
+    <button id="play-btn">▶ &nbsp;ENTER THE TOMB</button>
+    <div id="menu-status">Creating world…</div>
+
+    <div class="howto">
+      <div><b>WASD</b> move</div><div><b>Mouse</b> aim</div>
+      <div><b>Click / F</b> fire (hold <b>Shift</b> too)</div><div><b>1–7 / Wheel / Q</b> weapons</div>
+      <div><b>Space</b> dodge roll (i-frames)</div><div><b>X</b> auto-fire toggle · touchpad 🎯</div>
+      <div><b>T</b> chat</div><div><b>Tab</b> scores · <b>M</b> mute</div>
+    </div>
+    <div class="howto-note">💀 Death drops everything but your machete. Grab the <b style="color:#ffb35c">Sunfire Rifle</b> at the centre altar — if you dare. Bots fill the arena while explorers gather.</div>
+  </div>
+</div>
+
+<!-- ======= HUD ======= -->
+<div id="hud" class="hidden">
+  <div id="top-center">
+    <div id="phase-label">MATCH</div>
+    <div id="timer">5:00</div>
+    <div id="timer-bar"><div id="timer-bar-fill"></div></div>
+  </div>
+
+  <div id="killfeed"></div>
+
+  <div id="top-right">
+    <div class="row-btns">
+      <button id="mute-btn" title="Mute (M)">🔊</button>
+      <button id="scores-btn" title="Scores (Tab)">🏆</button>
+      <button id="menu-btn" title="How to play">?</button>
+    </div>
+    <canvas id="minimap" width="184" height="138"></canvas>
+    <div id="live-board"></div>
+  </div>
+
+  <div id="announce" class="hidden"><div id="announce-main"></div><div id="announce-sub"></div></div>
+  <div id="hitmarker"></div>
+  <div id="dmg-dir"></div>
+  <div id="pickup-toast"></div>
+
+  <div id="chat-wrap">
+    <div id="chat-log"></div>
+    <input id="chat-input" maxlength="120" placeholder="Message the expedition… (Enter to send)" autocomplete="off" />
+  </div>
+
+  <div id="player-card">
+    <div id="pc-top"><span id="pc-dot"></span><span id="pc-name">Explorer</span><span id="pc-kd">0 / 0</span></div>
+    <div id="hp-bar"><div id="hp-fill"></div><div id="hp-text">100</div></div>
+    <div id="roll-pip-wrap"><div id="roll-pip"><div id="roll-fill"></div></div><span>SPACE · ROLL</span></div>
+  </div>
+
+  <div id="weapon-bar"></div>
+  <div id="autofire-chip" class="hidden">🎯 AUTO-FIRE ON · X to stop</div>
+  <div id="controls-hint">WASD move · Mouse aim · Click / F / Shift fire · X auto-fire · 1–7 weapons · Space roll · T chat</div>
+</div>
+
+<!-- ======= RESPAWN ======= -->
+<div id="respawn" class="hidden">
+  <div id="respawn-title">💀 YOU DIED</div>
+  <div id="respawn-sub">Taken by a rival explorer</div>
+  <div id="respawn-bar-wrap"><div id="respawn-bar"></div></div>
+  <div id="respawn-count">2</div>
+  <div class="respawn-note">Your loot is gone — machete only. The tomb provides… elsewhere.</div>
+</div>
+
+<!-- ======= TAB LEADERBOARD ======= -->
+<div id="board-overlay" class="hidden">
+  <div class="board-card">
+    <h2>🏆 STANDINGS</h2>
+    <table id="board-table"></table>
+  </div>
+</div>
+
+<!-- ======= PODIUM ======= -->
+<div id="podium" class="hidden">
+  <div class="podium-inner">
+    <div class="podium-title">THE EXPEDITION ENDS</div>
+    <div id="podium-cards"></div>
+    <div class="board-card slim">
+      <table id="podium-table"></table>
+    </div>
+    <div id="podium-next">Next expedition in <span id="podium-count">18</span>s — loot up and go again!</div>
+    <button id="again-btn">⚔ &nbsp;BACK TO THE FRAY</button>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+<div id="touch-ui" class="hidden">
+  <div id="joy-move" class="joy"><div class="joy-knob"></div></div>
+  <div id="joy-aim" class="joy"><div class="joy-knob"></div></div>
+  <button id="touch-roll">ROLL</button>
+</div>
+
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
